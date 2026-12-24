@@ -223,10 +223,13 @@ fn build() {
         );
         return;
     }
+    // Startup skipped this without assets; the atlases and CTM rules need it.
+    #[cfg(resource_packs)]
+    crate::resourcepacks::mount();
     let textures_dir = crate::textures_dir().to_string_lossy().into_owned();
     let textures = crate::scene::Textures::blocks(&textures_dir);
     let (block_atlas, block_tiles) = crate::scene::build_block_atlas(&textures, &textures_dir);
-    let gui_atlas = crate::gui::atlas::build_gui_atlas(&crate::assets_root());
+    let gui_atlas = crate::gui::atlas::build_gui_atlas(crate::assets_root());
     *PREPARED.lock().unwrap() = Some(Prepared {
         block_atlas,
         block_tiles,

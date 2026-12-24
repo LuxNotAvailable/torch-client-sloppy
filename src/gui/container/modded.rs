@@ -66,24 +66,29 @@ pub(crate) fn slot_pos(i: usize) -> (f32, f32) {
 }
 
 /// The plain grid's rows for a menu of `count` slots, the player's 36
-/// among them.
-fn rows(count: usize) -> usize {
-    count.saturating_sub(PLAYER_SLOTS).div_ceil(9).max(1)
+/// from `player` when they fit.
+fn rows(count: usize, player: usize) -> usize {
+    let own = if player + PLAYER_SLOTS <= count {
+        count - PLAYER_SLOTS
+    } else {
+        count
+    };
+    own.div_ceil(9).max(1)
 }
 
 /// The menu's first player slot: `player` (azalea's match), else the last
-/// 36.
+/// 36; `count` (none) when the menu has fewer than 36.
 fn player_start(count: usize, player: Option<usize>) -> usize {
     player
         .filter(|p| p + PLAYER_SLOTS <= count)
-        .unwrap_or(count.saturating_sub(PLAYER_SLOTS))
+        .unwrap_or(count.checked_sub(PLAYER_SLOTS).unwrap_or(count))
 }
 
 /// Slot positions for the plain grid: the menu's own slots nine to a row
 /// (those after the player's too, as upgrade slots), then the inventory.
 fn plain_layout(count: usize, player: Option<usize>) -> Placed {
     let player = player_start(count, player);
-    let rows = rows(count);
+    let rows = rows(count, player);
     let inv_y = 18.0 + rows as f32 * SLOT_PITCH + 13.0;
     let slots = (0..count)
         .map(|i| {
@@ -174,7 +179,10 @@ fn draw_screen(
     let mut events = Vec::new();
     let (pressed, tooltip) = draw_buttons(p, ctx, screen, (left, top));
     if let Some((button, menu_button)) = pressed {
-        if let Some(id) = menu_button.and_then(|id| u8::try_from(id).ok()) {
+        // Vanilla's `mouseClicked` presses on the left button only.
+        if !ctx.input.right_click
+            && let Some(id) = menu_button.and_then(|id| u8::try_from(id).ok())
+        {
             out.push(InvAction::ButtonClick(id));
         }
         events.push(torch_mod_api::ScreenInput::Button {
@@ -204,30 +212,10 @@ fn draw_screen(
     );
     // Clicks on the plugin's own slots are its, not the server's (and any
     // pickup the slot panel previewed is dropped).
-    if !screen.plugin_slots.is_empty() {
-        let before = events.len();
-        out.retain(|action| {
-            let InvAction::Click(op) = action else {
-                return true;
-            };
-            let Some(slot) = op.slot_num().map(u32::from) else {
-                return true;
-            };
-            if !screen.plugin_slots.contains(&slot) {
-                return true;
-            }
-            use azalea_inventory::operations::{ClickOperation, PickupClick};
-            events.push(torch_mod_api::ScreenInput::SlotClick {
-                slot,
-                right: matches!(op, ClickOperation::Pickup(PickupClick::Right { .. })),
-                shift: matches!(op, ClickOperation::QuickMove(_)),
-                ctrl: ctx.input.ctrl,
-            });
-            false
-        });
-        if events.len() > before {
-            state.slots.cursor = None;
-        }
+    if !screen.plugin_slots.is_empty()
+        && take_plugin_clicks(&screen.plugin_slots, ctx.input.ctrl, out, &mut events)
+    {
+        state.slots.cursor = None;
     }
     for d in &screen.overlay {
         draw_overlay(p, d, (left, top));
@@ -267,6 +255,53 @@ fn draw_screen(
         crate::gui::tooltip::draw_lines(p, &lines, m.x, m.y, ctx.vw, ctx.vh);
     }
     hovered
+}
+
+/// Takes clicks on `plugin_slots` out of `out` into `events`; whether any
+/// was taken. Only clicks `ScreenInput::SlotClick` can say are reported.
+fn take_plugin_clicks(
+    plugin_slots: &[u32],
+    ctrl: bool,
+    out: &mut Vec<InvAction>,
+    events: &mut Vec<torch_mod_api::ScreenInput>,
+) -> bool {
+    use azalea_inventory::operations::{ClickOperation, PickupClick, QuickMoveClick};
+    let ours = |op: &ClickOperation| {
+        op.slot_num()
+            .is_some_and(|s| plugin_slots.contains(&u32::from(s)))
+    };
+    // A drag touching a plugin slot is dropped whole: half a drag is malformed.
+    let drag = out
+        .iter()
+        .any(|a| matches!(a, InvAction::Click(op @ ClickOperation::QuickCraft(_)) if ours(op)));
+    let before = out.len();
+    out.retain(|action| {
+        let InvAction::Click(op) = action else {
+            return true;
+        };
+        if drag && matches!(op, ClickOperation::QuickCraft(_)) {
+            return false;
+        }
+        if !ours(op) {
+            return true;
+        }
+        let (right, shift) = match op {
+            ClickOperation::Pickup(PickupClick::Right { .. }) => (true, false),
+            ClickOperation::Pickup(_) => (false, false),
+            ClickOperation::QuickMove(QuickMoveClick::Left { .. }) => (false, true),
+            ClickOperation::QuickMove(QuickMoveClick::Right { .. }) => (true, true),
+            // Keys, middle and double clicks: no `SlotClick` says them.
+            _ => return false,
+        };
+        events.push(torch_mod_api::ScreenInput::SlotClick {
+            slot: op.slot_num().map_or(0, u32::from),
+            right,
+            shift,
+            ctrl,
+        });
+        false
+    });
+    out.len() < before
 }
 
 /// One overlay drawing.
@@ -491,7 +526,7 @@ fn draw_plain(
     (left, top): (f32, f32),
     out: &mut Vec<InvAction>,
 ) -> Option<SlotStack> {
-    let rows = rows(count);
+    let rows = rows(count, player_start(count, snap.container_player_start));
     // The chest sheet: its top edge, a slot row per row, then the inventory.
     let sheet = "container/generic_54";
     p.blit_sheet(sheet, 0.0, 0.0, CONTAINER_W, 17.0, left, top);
@@ -554,5 +589,62 @@ mod tests {
         assert_eq!(placed.slots[2], Some((8.0, 84.0)));
         assert_eq!(placed.slots[2 + 27], Some((8.0, 142.0)));
         assert_eq!(slot_pos(usize::MAX), HIDDEN);
+    }
+
+    #[test]
+    fn a_menu_smaller_than_the_inventory_has_no_player_slots() {
+        assert_eq!(player_start(9, None), 9);
+        let placed = plain_layout(27, None);
+        // Three rows of its own, none taken for the inventory.
+        assert_eq!(placed.size, (176.0, 168.0));
+        assert_eq!(placed.slots[26], Some((152.0, 54.0)));
+    }
+
+    #[test]
+    fn plugin_slot_clicks_go_to_the_plugin_only() {
+        use azalea_inventory::operations::*;
+        let click = |op: ClickOperation| InvAction::Click(op);
+        let craft = |status| {
+            click(ClickOperation::QuickCraft(QuickCraftClick {
+                kind: QuickCraftKind::Left,
+                status,
+            }))
+        };
+        let mut out = vec![
+            click(PickupClick::Left { slot: Some(3) }.into()),
+            click(QuickMoveClick::Right { slot: 3 }.into()),
+            click(ThrowClick::All { slot: 3 }.into()),
+            click(PickupClick::Left { slot: Some(5) }.into()),
+            craft(QuickCraftStatus::Start),
+            craft(QuickCraftStatus::Add { slot: 5 }),
+            craft(QuickCraftStatus::Add { slot: 3 }),
+            craft(QuickCraftStatus::End),
+        ];
+        let mut events = Vec::new();
+        assert!(take_plugin_clicks(&[3], true, &mut out, &mut events));
+        // Only the click on slot 5 reaches the server; the drag is gone whole.
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out[0],
+            InvAction::Click(ClickOperation::Pickup(PickupClick::Left { slot: Some(5) }))
+        ));
+        use torch_mod_api::ScreenInput::SlotClick;
+        assert_eq!(
+            events,
+            [
+                SlotClick {
+                    slot: 3,
+                    right: false,
+                    shift: false,
+                    ctrl: true
+                },
+                SlotClick {
+                    slot: 3,
+                    right: true,
+                    shift: true,
+                    ctrl: true
+                },
+            ]
+        );
     }
 }

@@ -609,6 +609,9 @@ impl GamePacketHandler<'_> {
                 let bundle = p.as_entity_bundle(world_name.to_owned());
                 let mut spawned =
                     commands.spawn((entity_id, LoadedBy(HashSet::from([self.player])), bundle));
+                if let Some(raw) = p.modded_type {
+                    spawned.insert(azalea_entity::ModdedEntity(raw));
+                }
                 let ecs_entity: Entity = spawned.id();
                 debug!(
                     "spawned entity {ecs_entity:?} with id {entity_id:?} at {pos:?}",

@@ -19,9 +19,13 @@ pub struct FluidLook {
 
 static LOOKS: RwLock<Option<HashMap<String, Option<Arc<FluidLook>>>>> = RwLock::new(None);
 
-/// Forgets every look (packages or plugins changed).
+/// Each loaded source fluid's slot ([`slot`]).
+static SLOTS: RwLock<Option<HashMap<String, u8>>> = RwLock::new(None);
+
+/// Forgets every look and slot (packages or plugins changed).
 pub fn clear() {
     *LOOKS.write() = None;
+    *SLOTS.write() = None;
 }
 
 /// The source fluid a fluid id names: `create:flowing_honey` and
@@ -115,14 +119,50 @@ pub fn atlas_key(sprite: &str) -> &str {
         .unwrap_or(sprite)
 }
 
-/// Which of six slots a modded fluid takes in the mesher's fluid grid, so
-/// two different fluids side by side don't merge (`terrain::FluidKind`).
+/// Modded slots in the mesher's 4-bit fluid kind, past water and lava
+/// (`terrain::occupancy`).
+pub const SLOT_COUNT: u8 = 16 - crate::terrain::FLUID_MODDED;
+
+/// Which slot a modded fluid takes in the mesher's fluid grid, so two
+/// different fluids side by side don't merge (`terrain::FluidKind`): its
+/// source's place among the packages' sorted fluids. Past [`SLOT_COUNT`]
+/// fluids, slots repeat (logged once).
 pub fn slot(fluid: &str) -> u8 {
     let source = source_of(fluid);
-    let hash = source.bytes().fold(0x811C_9DC5u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    if let Some(&hit) = SLOTS.read().as_ref().and_then(|m| m.get(&source)) {
+        return hit;
+    }
+    let mut slots = SLOTS.write();
+    let map = slots.get_or_insert_with(|| {
+        let sources = sources(super::modded::fluid_types());
+        if sources.len() > SLOT_COUNT as usize {
+            crate::log_warn!(
+                "mods",
+                "{} modded fluids, {SLOT_COUNT} slots: some that touch merge",
+                sources.len()
+            );
+        }
+        slots_of(&sources)
     });
-    (hash % 6) as u8
+    // A fluid no package lists: past the listed ones, still deterministic.
+    let next = (map.len() % SLOT_COUNT as usize) as u8;
+    *map.entry(source).or_insert(next)
+}
+
+/// Sorted distinct sources of `fluids`.
+fn sources(fluids: Vec<&str>) -> Vec<String> {
+    let mut out: Vec<String> = fluids.into_iter().map(source_of).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn slots_of(sources: &[String]) -> HashMap<String, u8> {
+    sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), (i % SLOT_COUNT as usize) as u8))
+        .collect()
 }
 
 #[cfg(test)]
@@ -135,6 +175,20 @@ mod tests {
         assert_eq!(source_of("m:oil_flowing"), "m:oil");
         assert_eq!(source_of("m:oil"), "m:oil");
         assert_eq!(slot("create:flowing_honey"), slot("create:honey"));
+    }
+
+    #[test]
+    fn each_fluid_gets_its_own_slot_until_they_run_out() {
+        let names: Vec<String> = (0..20).map(|i| format!("m:f{i:02}")).collect();
+        let mut fluids: Vec<&str> = names.iter().map(String::as_str).collect();
+        fluids.push("m:flowing_f00");
+        let slots = slots_of(&sources(fluids));
+        assert_eq!(slots.len(), 20);
+        let first: std::collections::HashSet<u8> = (0..SLOT_COUNT)
+            .map(|i| slots[&format!("m:f{i:02}")])
+            .collect();
+        assert_eq!(first.len(), SLOT_COUNT as usize);
+        assert_eq!(slots["m:f14"], slots["m:f00"]);
     }
 
     #[test]

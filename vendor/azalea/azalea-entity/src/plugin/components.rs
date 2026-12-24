@@ -58,6 +58,27 @@ impl EntityBundle {
     }
 }
 
+/// An entity of a mod's type azalea doesn't know (spawned as a marker):
+/// its raw type id. Pickable, sized by [`MODDED_DIMENSIONS`].
+#[derive(Clone, Component, Copy, Debug)]
+pub struct ModdedEntity(pub u32);
+
+/// Set by the client: a modded entity type's size by its raw type id.
+pub static MODDED_DIMENSIONS: std::sync::OnceLock<fn(u32) -> EntityDimensions> =
+    std::sync::OnceLock::new();
+
+impl EntityBundle {
+    /// A modded entity's bundle: the marker's, sized by [`MODDED_DIMENSIONS`].
+    pub fn modded(uuid: Uuid, pos: Vec3, raw: u32, world_name: WorldName) -> Self {
+        let mut bundle = Self::new(uuid, pos, EntityKind::Marker, world_name);
+        if let Some(size) = MODDED_DIMENSIONS.get() {
+            bundle.dimensions = size(raw);
+            bundle.physics = Physics::new(&bundle.dimensions, pos);
+        }
+        bundle
+    }
+}
+
 #[derive(Clone, Component, Copy, Default)]
 pub struct Dead;
 

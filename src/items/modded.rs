@@ -72,10 +72,17 @@ pub fn load_packages(packages: &[(String, String)]) {
                 .map(|f| f["can_always_eat"].as_bool().unwrap_or(false));
             let entry = ItemUse {
                 animation: item["use_animation"].as_str().and_then(Use::parse),
-                ticks: item["use_ticks"].as_i64().unwrap_or(0) as i32,
+                // Clamped, never cast: vanilla's bounds (`max_stack_size` 1..=99).
+                ticks: item["use_ticks"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .clamp(0, i64::from(i32::MAX)) as i32,
                 food,
-                max_damage: item["max_damage"].as_u64().unwrap_or(0) as u32,
-                max_stack: item["max_stack"].as_u64().unwrap_or(64).max(1) as u32,
+                max_damage: item["max_damage"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(i32::MAX as u64) as u32,
+                max_stack: item["max_stack"].as_u64().unwrap_or(64).clamp(1, 99) as u32,
             };
             out.entry(name.to_owned()).or_insert(entry);
         }
@@ -122,7 +129,9 @@ mod tests {
             r#"[{"name": "fd:tomato", "use_animation": "eat", "use_ticks": 32,
                  "food": {"can_always_eat": false, "nutrition": 1}},
                 {"name": "fd:cocoa", "use_animation": "drink", "use_ticks": 32},
-                {"name": "fd:knife", "max_damage": 250, "max_stack": 1}]"#
+                {"name": "fd:knife", "max_damage": 250, "max_stack": 1},
+                {"name": "fd:bad", "use_ticks": 9999999999, "max_damage": 9999999999,
+                 "max_stack": 4294967297}]"#
                 .into(),
         )]);
         let tomato = get("fd:tomato").unwrap();
@@ -141,5 +150,9 @@ mod tests {
         );
         assert_eq!(get("fd:tomato").unwrap().max_stack, 64);
         assert!(get("fd:nothing").is_none());
+        // Hostile numbers clamp, never wrap.
+        let bad = get("fd:bad").unwrap();
+        assert_eq!((bad.ticks, bad.max_stack), (i32::MAX, 99));
+        assert_eq!(bad.max_damage, i32::MAX as u32);
     }
 }

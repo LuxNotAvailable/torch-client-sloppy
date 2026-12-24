@@ -51,7 +51,6 @@ const TABS_PER_PAGE: usize = 10;
 /// A mod's items as one tab, in the server's (registration) order.
 struct ModTab {
     namespace: &'static str,
-    title: &'static str,
     icon: &'static str,
     items: Vec<&'static str>,
 }
@@ -69,8 +68,12 @@ fn mod_tabs() -> std::sync::Arc<Vec<ModTab>> {
     }
     let tabs = std::sync::Arc::new(group_mod_tabs(&items));
     *cache = Some((items, tabs.clone()));
+    TABS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tabs
 }
+
+/// Bumped each time [`mod_tabs`] rebuilds: a mod tab's index may name another mod.
+static TABS_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Items (in id order) as one tab per namespace, each led by its first item.
 fn group_mod_tabs(items: &[(u32, &'static str)]) -> Vec<ModTab> {
@@ -81,7 +84,6 @@ fn group_mod_tabs(items: &[(u32, &'static str)]) -> Vec<ModTab> {
             Some(tab) => tab.items.push(id),
             None => tabs.push(ModTab {
                 namespace: ns,
-                title: mod_title(ns),
                 icon: id,
                 items: vec![id],
             }),
@@ -92,14 +94,11 @@ fn group_mod_tabs(items: &[(u32, &'static str)]) -> Vec<ModTab> {
 
 /// A mod's tab title: its main creative tab's name from the language
 /// (`itemGroup.create.base`, `itemGroup.create`), else its namespace.
+/// Looked up each time, so a language change shows.
 fn mod_title(ns: &str) -> &'static str {
-    static TITLES: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let mut titles = TITLES.lock().unwrap();
-    if let Some(t) = titles.get(ns) {
-        return t;
-    }
+    // Interned by text: each distinct title leaks once.
+    static TITLES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
     let title = [format!("itemGroup.{ns}.base"), format!("itemGroup.{ns}")]
         .into_iter()
         .find(|k| crate::gui::tooltip::has_translation(k))
@@ -110,8 +109,12 @@ fn mod_title(ns: &str) -> &'static str {
                 .map(|f| f.to_uppercase().chain(c).collect())
                 .unwrap_or_default()
         });
+    let mut titles = TITLES.lock().unwrap();
+    if let Some(&t) = titles.get(title.as_str()) {
+        return t;
+    }
     let title: &'static str = Box::leak(title.into_boxed_str());
-    titles.insert(ns.to_owned(), title);
+    titles.insert(title);
     title
 }
 
@@ -150,6 +153,8 @@ pub struct CreativeState {
     pub hovered_tab_title: Option<&'static str>,
     /// The page of tabs shown (0: vanilla's).
     pub page: usize,
+    /// [`TABS_GENERATION`] when `tab` was last checked.
+    tabs_generation: u32,
 }
 
 impl CreativeState {
@@ -174,6 +179,7 @@ impl Default for CreativeState {
             dirty: true,
             hovered_tab_title: None,
             page: 0,
+            tabs_generation: 0,
         }
     }
 }
@@ -215,7 +221,9 @@ fn tab_info(i: usize) -> TabInfo {
         i if i >= MOD_TAB0 => {
             let tabs = mod_tabs();
             let k = i - MOD_TAB0;
-            let (title, icon) = tabs.get(k).map_or(("", "barrier"), |t| (t.title, t.icon));
+            let (title, icon) = tabs
+                .get(k)
+                .map_or(("", "barrier"), |t| (mod_title(t.namespace), t.icon));
             let slot = k % TABS_PER_PAGE;
             TabInfo {
                 title,
@@ -485,7 +493,7 @@ fn rebuild(st: &mut CreativeState) {
 }
 
 fn row_count(len: usize) -> i32 {
-    (len as i32).div_euclid(9) + i32::from(len % 9 != 0) - ROWS as i32
+    (len as i32).div_euclid(9) + i32::from(!len.is_multiple_of(9)) - ROWS as i32
 }
 
 fn can_scroll(len: usize) -> bool {
@@ -566,7 +574,10 @@ pub fn draw(
     let left = ((ctx.vw - IMAGE_W) / 2.0).floor();
     let top = ((ctx.vh - IMAGE_H) / 2.0).floor();
 
-    if st.tab >= MOD_TAB0 + mod_tabs().len() {
+    let mod_count = mod_tabs().len();
+    let generation = TABS_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    let tabs_changed = std::mem::replace(&mut st.tabs_generation, generation) != generation;
+    if st.tab >= MOD_TAB0 + mod_count || (tabs_changed && st.tab >= MOD_TAB0) {
         st.tab = 0;
         st.dirty = true;
     }
@@ -1350,7 +1361,7 @@ mod visual {
 
     #[test]
     fn preview_creative_states() {
-        let atlas = build_gui_atlas(&crate::assets_root());
+        let atlas = build_gui_atlas(crate::assets_root());
         let (vw, vh) = (427.0_f32, 240.0_f32);
         let shared: Arc<SharedMutex> = Arc::new(SharedMutex::new(SharedState {
             in_world: true,

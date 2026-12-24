@@ -306,7 +306,7 @@ fn dumped_tint(name: &str, baked: &crate::blocks::BakedBlock) -> TintKind {
 /// `None` when the state isn't dumped or its model didn't load.
 fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
     use crate::blocks::modded::Render;
-    let (name, props, light, render, block_entity, offset, fluid) =
+    let (name, props, light, render, block_entity, offset, fluid, occludes) =
         crate::blocks::modded::with_state(state.id(), |s| {
             let props: HashMap<&str, &str> = s.props.iter().copied().collect();
             (
@@ -317,6 +317,7 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
                 s.block_entity,
                 s.fact.offset,
                 s.fact.fluid,
+                s.fact.occludes,
             )
         })?;
     let empty = |state: azalea::block::BlockState| RenderedBlock {
@@ -363,13 +364,14 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
     // A see-through layer, or a block drawn off its cell, covers none of
     // its neighbours' faces.
     let translucent = baked.translucent;
-    let shape = if translucent || offset != ShapeOffset::None {
+    // `noOcclusion` (`canOcclude` false): culls nothing, whatever its model.
+    let shape = if translucent || !occludes || offset != ShapeOffset::None {
         0
     } else {
         crate::blocks::shape::intern(crate::blocks::shape::sides_of(&baked))
     };
     Some(RenderedBlock {
-        is_solid: baked.is_solid && !translucent,
+        is_solid: baked.is_solid && !translucent && occludes,
         full_cube: baked.full_cube,
         geom: BlockGeom::Model(baked),
         emission: light,
@@ -526,8 +528,10 @@ pub fn is_solid(state: azalea::block::BlockState) -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     // A modded state by its dump; one no dump names is solid, as stone.
     if !state.is_vanilla() {
-        return crate::blocks::modded::with_state(state.id(), |s| s.fact.solid_render)
-            .unwrap_or(true);
+        return crate::blocks::modded::with_state(state.id(), |s| {
+            s.fact.occludes && s.fact.solid_render
+        })
+        .unwrap_or(true);
     }
     const UNKNOWN: u8 = 0;
     const SOLID: u8 = 1;

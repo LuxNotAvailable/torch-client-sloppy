@@ -195,7 +195,11 @@ pub fn update_bounding_box(
 pub fn update_dimensions(
     mut query: Query<
         (&mut EntityDimensions, &EntityKindComponent, &Pose),
-        Or<(Changed<EntityKindComponent>, Changed<Pose>)>,
+        // A modded entity keeps its dumped size, not the marker's.
+        (
+            Or<(Changed<EntityKindComponent>, Changed<Pose>)>,
+            Without<ModdedEntity>,
+        ),
     >,
 ) {
     for (mut dimensions, kind, pose) in query.iter_mut() {

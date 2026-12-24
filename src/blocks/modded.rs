@@ -57,7 +57,6 @@ pub struct Fact {
     pub render: Render,
     pub destroy_time: f32,
     pub needs_tool: bool,
-    pub air: bool,
     pub friction: f32,
     /// Its block's speed factor (soul sand 0.4) and jump factor (honey 0.5).
     pub speed_factor: f32,
@@ -211,14 +210,26 @@ impl Dump {
                 }
                 props.sort_unstable();
                 let solid_render = f["solid_render"].as_bool().unwrap_or(false);
+                let outline = shape(&f["outline"]);
+                let fluid = parse_fluid(&f["fluid"]);
+                // Vanilla's `getLightBlock` when the mod's needed a real level:
+                // 0 where skylight passes down (`propagatesSkylightDown`).
+                let skylight_blocked = fluid.is_some()
+                    || outline
+                        .as_deref()
+                        .is_none_or(|o| o == [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]);
+                let fallback_light_block = match (solid_render, skylight_blocked) {
+                    (true, _) => 15,
+                    (false, true) => 1,
+                    (false, false) => 0,
+                };
                 let fact = Fact {
                     collision: shape(&f["collision"]),
-                    outline: shape(&f["outline"]),
+                    outline,
                     light: f["light"].as_u64().unwrap_or(0).min(15) as u8,
-                    // Vanilla's rule when the mod's needed a real level.
                     light_block: f["light_block"]
                         .as_u64()
-                        .map_or(if solid_render { 15 } else { 1 }, |v| v.min(15) as u8),
+                        .map_or(fallback_light_block, |v| v.min(15) as u8),
                     occludes: f["occludes"].as_bool().unwrap_or(true),
                     solid_render,
                     render: match f["render"].as_str() {
@@ -228,12 +239,11 @@ impl Dump {
                     },
                     destroy_time: f["destroy_time"].as_f64().unwrap_or(1.0) as f32,
                     needs_tool: f["needs_tool"].as_bool().unwrap_or(false),
-                    air: f["air"].as_bool().unwrap_or(false),
                     friction,
                     speed_factor,
                     jump_factor,
                     offset: parse_offset(&f["offset"]),
-                    fluid: parse_fluid(&f["fluid"]),
+                    fluid,
                 };
                 states.push(ModdedStateRow {
                     props,
@@ -450,7 +460,7 @@ fn info_row(
         props.into(),
         fact,
     )));
-    *rows.write().entry(key).or_insert(row)
+    rows.write().entry(key).or_insert(row)
 }
 
 static TABLE: RwLock<Option<Arc<Table>>> = RwLock::new(None);
@@ -501,7 +511,12 @@ static ALIASES: std::sync::LazyLock<RwLock<HashMap<u32, u16>>> =
 fn physics_shape(fact: &Fact) -> azalea_physics::collision::ModdedShape {
     let full = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
     let collision = fact.collision.as_deref().unwrap_or(&full);
-    let outline = fact.outline.as_deref().unwrap_or(collision);
+    // Unmeasured outline: the collision's, or a full cube so it stays targetable.
+    let outline = match fact.outline.as_deref() {
+        Some(outline) => outline,
+        None if collision.is_empty() => &full,
+        None => collision,
+    };
     azalea_physics::collision::ModdedShape {
         collision: voxel_shape(collision),
         outline: voxel_shape(outline),
@@ -527,7 +542,7 @@ fn voxel_shape(boxes: &[[f32; 6]]) -> &'static azalea_physics::collision::VoxelS
         Shapes::or(acc, box_shape(x0, y0, z0, x1, y1, z1))
     });
     let leaked: &'static VoxelShape = Box::leak(Box::new(shape));
-    *shapes.write().entry(key).or_insert(leaked)
+    shapes.write().entry(key).or_insert(leaked)
 }
 
 /// A new connection: no modded states until its registry sync.
@@ -554,6 +569,9 @@ const FIRST_LOCAL: u16 = azalea::block::BlockState::MAX_STATE + 1;
 
 /// The compact id `u16::MAX` stays a stand-in for states past the room.
 fn to_local(network: u32) -> u16 {
+    if network == UNKNOWN {
+        return u16::MAX;
+    }
     if let Some(&vanilla) = ALIASES.read().get(&network) {
         return vanilla;
     }
@@ -580,11 +598,28 @@ fn to_local(network: u32) -> u16 {
     next as u16
 }
 
+/// A server id no state has: a compact id with no server id maps to it,
+/// never to a real modded state's.
+const UNKNOWN: u32 = u32::MAX;
+
 fn to_network(local: u16) -> u32 {
-    local
-        .checked_sub(FIRST_LOCAL)
-        .and_then(|i| IDS.read().network_of.get(i as usize).copied())
-        .unwrap_or(local as u32)
+    // Without the hooks ids stay the server's, as azalea's `network_id`.
+    network_of(
+        local,
+        azalea::block::block_state::MODDED_IDS.get().is_some(),
+    )
+}
+
+fn network_of(local: u16, hooked: bool) -> u32 {
+    match local.checked_sub(FIRST_LOCAL) {
+        Some(i) => IDS
+            .read()
+            .network_of
+            .get(i as usize)
+            .copied()
+            .unwrap_or(if hooked { UNKNOWN } else { local as u32 }),
+        None => local as u32,
+    }
 }
 
 /// Gives azalea the compact ids; before any chunk is read.
@@ -660,6 +695,8 @@ pub fn sound_group(name: &str) -> Option<&'static crate::util::block_model::Soun
 /// The server synced its block registry: name its modded states from the
 /// loaded packages.
 pub fn on_block_sync(wire_blocks: &HashMap<u32, String>, protocol: i32) {
+    #[cfg(resource_packs)]
+    crate::resourcepacks::mods::check_game(protocol);
     let Some(dump) = DUMP.read().clone() else {
         return;
     };
@@ -756,7 +793,7 @@ mod tests {
         let _lock = IDS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let big = 400_000;
         let local = to_local(big);
-        assert!(local >= FIRST_LOCAL && local < u16::MAX);
+        assert!((FIRST_LOCAL..u16::MAX).contains(&local));
         assert_eq!(to_local(big), local);
         assert_eq!(to_network(local), big);
         let other = to_local(big + 1);
@@ -764,6 +801,9 @@ mod tests {
         assert_eq!(to_network(other), big + 1);
         // Vanilla ids aren't touched.
         assert_eq!(to_network(5), 5);
+        // The stand-in id and unassigned ones name no server state.
+        assert_eq!(network_of(u16::MAX, true), UNKNOWN);
+        assert_eq!(to_local(UNKNOWN), u16::MAX);
     }
 
     #[test]

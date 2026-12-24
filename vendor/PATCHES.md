@@ -53,6 +53,11 @@ Treat as our code. History: `git log -- vendor/azalea`. Main areas:
   given, its content packet places the player slots where they match the
   player's own (`place_modded_player_slots`, called from
   `handle_set_container_content_trigger`).
+- Modded entities: a spawn with `modded_type` gets `ModdedEntity(raw)`
+  and the size the client's `MODDED_DIMENSIONS` hook gives
+  (`EntityBundle::modded`, `azalea-entity/src/plugin/components.rs`;
+  `update_dimensions` leaves it); `MaybePickableEntityQuery` picks them
+  (`azalea-client/src/plugins/interact/pick.rs`).
 - `azalea-physics`: `ExternalPush` (`lib.rs`), set by the game each tick
   from a mod plugin's `entity_motion` (a belt carrying the player): `travel`
   applies its `PushStep`s in order (collision moves, `setPos` offsets,

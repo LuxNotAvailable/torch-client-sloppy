@@ -254,7 +254,11 @@ fn package_rules(images: &mut Vec<(String, image::RgbaImage)>) -> Vec<Rule> {
                 entry["original"].as_str(),
                 entry["connected"].as_str(),
                 entry["type"].as_str().and_then(CreateType::parse),
-                entry["sheet"].as_u64().map(|n| n as u32),
+                // Create's sheets are 4 or 8 a side; 16 bounds a hostile one.
+                entry["sheet"]
+                    .as_u64()
+                    .filter(|n| (1..=16).contains(n))
+                    .map(|n| n as u32),
             ) else {
                 continue;
             };
@@ -501,6 +505,10 @@ fn bare(name: &str) -> String {
         .to_owned()
 }
 
+/// Tiles one properties file may name: a hostile `0-4294967295` stops here.
+#[cfg(resource_packs)]
+const MAX_TILES: usize = 4096;
+
 #[cfg(resource_packs)]
 fn parse(
     text: &str,
@@ -524,8 +532,8 @@ fn parse(
         "top" => Method::Top,
         "random" => Method::Random,
         "repeat" => Method::Repeat(
-            get("width").parse().unwrap_or(1).max(1),
-            get("height").parse().unwrap_or(1).max(1),
+            get("width").parse().unwrap_or(1).clamp(1, 64),
+            get("height").parse().unwrap_or(1).clamp(1, 64),
         ),
         "fixed" => Method::Fixed,
         _ => return None,
@@ -568,7 +576,10 @@ fn parse(
             .split_once('-')
             .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
         let names: Vec<String> = match (range, word.parse::<u32>()) {
-            (Some((a, b)), _) => (a..=b).map(|n| n.to_string()).collect(),
+            (Some((a, b)), _) => (a..=b)
+                .take(MAX_TILES.saturating_sub(tiles.len()))
+                .map(|n| n.to_string())
+                .collect(),
             (None, Ok(n)) => vec![n.to_string()],
             _ => vec![word.trim_end_matches(".png").to_owned()],
         };
@@ -595,7 +606,7 @@ fn parse(
     let needed = match method {
         Method::Ctm => 47,
         Method::Horizontal | Method::Vertical => 4,
-        Method::Repeat(w, h) => (w * h) as usize,
+        Method::Repeat(w, h) => w.checked_mul(h).map_or(usize::MAX, |n| n as usize),
         _ => 1,
     };
     (tiles.len() >= needed).then_some(Rule {
@@ -955,6 +966,26 @@ mod tests {
         assert_eq!(connected_tile(&base, 0), base);
         let open = connected_tile(&base, 0xFF);
         assert!(open.pixels().all(|p| p.0 == [0, 0, 0, 40]));
+    }
+
+    #[test]
+    fn hostile_sheets_are_skipped_not_overflowed() {
+        set_package_rules(vec![(
+            "bad.torchmod".into(),
+            r#"[{"original": "m:block/a", "connected": "m:block/a_c", "type": "omnidirectional",
+                 "sheet": 70000},
+                {"original": "m:block/b", "connected": "m:block/b_c", "type": "omnidirectional",
+                 "sheet": 4294967298}]"#
+                .into(),
+        )]);
+        assert!(package_rules(&mut Vec::new()).is_empty());
+    }
+
+    #[cfg(resource_packs)]
+    #[test]
+    fn hostile_properties_stay_bounded() {
+        let text = "method=repeat\nwidth=4294967295\nheight=4294967295\ntiles=0-4294967295";
+        assert!(parse(text, "optifine/ctm/x", "x", &mut Vec::new()).is_none());
     }
 
     #[test]

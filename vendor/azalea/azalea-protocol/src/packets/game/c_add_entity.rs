@@ -68,7 +68,17 @@ impl AzBuf for ClientboundAddEntity {
 impl ClientboundAddEntity {
     #[cfg(feature = "bevy_ecs")]
     pub fn as_entity_bundle(&self, world_name: WorldName) -> azalea_entity::EntityBundle {
-        azalea_entity::EntityBundle::new(self.uuid, self.position, self.entity_type, world_name)
+        match self.modded_type {
+            Some(raw) => {
+                azalea_entity::EntityBundle::modded(self.uuid, self.position, raw, world_name)
+            }
+            None => azalea_entity::EntityBundle::new(
+                self.uuid,
+                self.position,
+                self.entity_type,
+                world_name,
+            ),
+        }
     }
 
     #[cfg(feature = "bevy_ecs")]
@@ -76,4 +86,3 @@ impl ClientboundAddEntity {
         azalea_entity::metadata::apply_default_metadata(entity, self.entity_type);
     }
 }
-

@@ -104,6 +104,24 @@ fn kept(key: &str, namespaces: &[String]) -> bool {
         && parts.next().is_some_and(|rest| !rest.is_empty())
 }
 
+/// Each loaded package's `game.minecraft`, as `(package, version)`.
+static GAMES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Warns for each package dumped on another game version than the
+/// server's `protocol`: its block state order may not match.
+pub(crate) fn check_game(protocol: i32) {
+    use crate::protocol::version::ProtocolVersion;
+    let server = ProtocolVersion::from_protocol(protocol).map_or("?", |v| v.name);
+    for (package, game) in GAMES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if ProtocolVersion::from_name(game).map(|v| v.protocol) != Some(protocol) {
+            crate::log_warn!(
+                "mods",
+                "{package} was made for Minecraft {game}, the server is {server}: its blocks may not line up"
+            );
+        }
+    }
+}
+
 fn package(path: &Path, name: &str) -> Result<Package, String> {
     let source = Source::open(path, "")?;
     let manifest: Value = source
@@ -120,6 +138,31 @@ fn package(path: &Path, name: &str) -> Result<Package, String> {
         .iter()
         .filter_map(|n| n.as_str().map(str::to_owned))
         .collect();
+    let mods: Vec<String> = manifest["mods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            format!(
+                "{} {}",
+                m["id"].as_str().unwrap_or("?"),
+                m["version"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    let game = manifest["game"]["minecraft"].as_str().map(str::to_owned);
+    crate::log_info!(
+        "mods",
+        "{name}: {} for Minecraft {}",
+        mods.join(", "),
+        game.as_deref().unwrap_or("?")
+    );
+    if let Some(game) = game {
+        GAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name.to_owned(), game));
+    }
     let mut bytes = Vec::new();
     let mut ranges = Vec::new();
     for file in source.files() {

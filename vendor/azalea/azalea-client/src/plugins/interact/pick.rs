@@ -110,6 +110,8 @@ pub type MaybePickableEntityQuery<'world, 'state, 'a> = Query<
             With<Cushion>,
             With<Painting>,
             With<LeashKnot>,
+            // A mod's entity: the server decides what a hit does.
+            With<azalea_entity::ModdedEntity>,
         )>,
     ),
 >;

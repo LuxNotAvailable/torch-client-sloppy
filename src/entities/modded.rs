@@ -37,7 +37,8 @@ pub fn load_packages(packages: &[(String, String)]) {
             let Some(name) = t["name"].as_str() else {
                 continue;
             };
-            let f = |k: &str, d: f32| t[k].as_f64().map_or(d, |v| v as f32);
+            // Bounded: these become physics boxes (`azalea` pick and collide).
+            let f = |k: &str, d: f32| t[k].as_f64().map_or(d, |v| v.clamp(0.0, 64.0) as f32);
             let height = f("height", FALLBACK.height);
             out.entry(name.to_owned()).or_insert(Size {
                 width: f("width", FALLBACK.width),
@@ -47,6 +48,14 @@ pub fn load_packages(packages: &[(String, String)]) {
         }
     }
     *TYPES.write() = Some(out);
+    // Physics and picking size modded entities by this (`azalea_entity`).
+    azalea::entity::MODDED_DIMENSIONS.get_or_init(|| {
+        |raw| {
+            let s = size_of_raw(raw);
+            azalea::entity::dimensions::EntityDimensions::new(s.width, s.height)
+                .eye_height(s.eye_height)
+        }
+    });
 }
 
 /// A modded entity type's size by its id (`create:contraption`).
@@ -57,8 +66,9 @@ pub fn size(name: &str) -> Option<Size> {
 /// A modded entity's size by its raw (native) type id, through the
 /// server's synced registry; [`FALLBACK`] when nothing names it.
 pub fn size_of_raw(raw: u32) -> Size {
+    // The synced names drop `minecraft:`; `entities.json` keeps it.
     crate::protocol::modded_entity(raw)
-        .and_then(size)
+        .and_then(|name| size(name).or_else(|| size(&format!("minecraft:{name}"))))
         .unwrap_or(FALLBACK)
 }
 
