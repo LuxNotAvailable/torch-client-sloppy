@@ -185,7 +185,7 @@ fn login(_ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     let mut r = Reader::new(body);
     let mut out = Vec::with_capacity(body.len() + 4);
     copy(&mut r, &mut out, 4 + 1)?;
-    copy_list(&mut r, &mut out, |r, out| hop::identifier(r, out))?;
+    copy_list(&mut r, &mut out, hop::identifier)?;
     for _ in 0..3 {
         copy_varint(&mut r, &mut out)?;
     }
@@ -537,9 +537,7 @@ fn update_advancements(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
             }
             position.copy_from_slice(r.take(8)?);
         }
-        copy_list(r, out, |r, out| {
-            copy_list(r, out, |r, out| hop::identifier(r, out))
-        })?;
+        copy_list(r, out, |r, out| copy_list(r, out, hop::identifier))?;
         copy(r, out, 1)?;
         out.extend_from_slice(&position);
         Some(())

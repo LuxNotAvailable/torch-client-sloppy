@@ -400,13 +400,13 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
     let hotbar_sel = bot.selected_hotbar_slot().unwrap_or(0);
     let health = bot.health().unwrap_or(20.0);
     let dead = bot.component::<azalea::entity::Dead>().is_ok();
-    let death_score = dead
-        .then(|| {
-            bot.component::<azalea::entity::metadata::Score>()
-                .map(|s| s.0)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+    let death_score = if dead {
+        bot.component::<azalea::entity::metadata::Score>()
+            .map(|s| s.0)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let (food, saturation) = bot
         .hunger()
         .map(|h| (h.food, h.saturation))
@@ -1008,17 +1008,6 @@ pub(crate) fn handle_tick(bot: &Client, shared: &Arc<SharedMutex>) {
         );
     }
 
-    // Mod plugins' packets (`host::send_to_server`), before this tick's
-    // clicks, as a key press precedes them.
-    for (channel, payload) in crate::modapi::take_outgoing() {
-        bot.write_packet(
-            azalea_protocol::packets::game::s_custom_payload::ServerboundCustomPayload {
-                identifier: channel.as_str().into(),
-                data: payload.into(),
-            },
-        );
-    }
-
     let (inv_actions, horse) = {
         let mut s = shared.lock().unwrap();
         let actions = std::mem::take(&mut s.session.inventory.inv_actions);
@@ -1036,6 +1025,24 @@ pub(crate) fn handle_tick(bot: &Client, shared: &Arc<SharedMutex>) {
         };
         (actions, horse)
     };
+    // A screen button's `menu_button` precedes what its `screen_input`
+    // sent (MOD_API.md); the rest of the clicks follow plugins' packets.
+    let (buttons, inv_actions): (Vec<_>, Vec<_>) = inv_actions
+        .into_iter()
+        .partition(|a| matches!(a, InvAction::ButtonClick(_)));
+    if !buttons.is_empty() {
+        apply_inv_actions(bot, buttons, None);
+    }
+    // Mod plugins' packets (`host::send_to_server`), before this tick's
+    // clicks, as a key press precedes them.
+    for (channel, payload) in crate::modapi::take_outgoing() {
+        bot.write_packet(
+            azalea_protocol::packets::game::s_custom_payload::ServerboundCustomPayload {
+                identifier: channel.as_str().into(),
+                data: payload.into(),
+            },
+        );
+    }
     let applied_clicks = inv_actions.len();
     let closing = inv_actions.iter().any(|a| matches!(a, InvAction::Close));
     apply_inv_actions(bot, inv_actions, horse);
@@ -1406,7 +1413,7 @@ pub(crate) fn handle_tick(bot: &Client, shared: &Arc<SharedMutex>) {
                 inv.container_menu.as_mut()
             && player.is_none()
             && slots.iter().any(|s| s.is_present())
-            && start + 36 <= slots.len()
+            && start.checked_add(36).is_some_and(|end| end <= slots.len())
         {
             *player = Some(start);
         }

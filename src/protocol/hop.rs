@@ -573,10 +573,6 @@ impl Translator {
     }
 }
 
-/// A registry id as a translated server numbers it, carried through every
-/// hop to the native numbering: a vanilla entry to its native id, a modded
-/// one shifted past the native range as packets carry it. `None` for a
-/// vanilla entry the native version doesn't have.
 /// How many ids vanilla has in `space` in the server's own numbering, when
 /// it's translated: where a modded server's own entries start.
 pub(crate) fn wire_vanilla_count(protocol: i32, space: IdSpace) -> Option<i32> {
@@ -584,6 +580,10 @@ pub(crate) fn wire_vanilla_count(protocol: i32, space: IdSpace) -> Option<i32> {
     Some(hops.first()?.ids.to_native.count(space))
 }
 
+/// A registry id as a translated server numbers it, carried through every
+/// hop to the native numbering: a vanilla entry to its native id, a modded
+/// one shifted past the native range as packets carry it. `None` for a
+/// vanilla entry the native version doesn't have.
 pub(crate) fn native_registry_id(protocol: i32, space: IdSpace, id: i32) -> Option<i32> {
     match Translator::for_protocol(protocol) {
         Some(t) => t
@@ -721,21 +721,32 @@ pub(super) fn copy_payload(
     out: &mut Vec<u8>,
     probe: &mut Vec<u8>,
     native: i32,
-    read: impl FnOnce(&mut std::io::Cursor<&[u8]>) -> bool,
+    read: impl Fn(&mut std::io::Cursor<&[u8]>) -> bool,
 ) -> Option<()> {
+    // A short window first: copying the whole rest per value is quadratic
+    // over a list. A read that fits the window reads alike on the rest.
+    const WINDOW: usize = 256;
+    let rest = r.rest();
     probe.clear();
     write_varint(probe, native);
     let prefix = probe.len();
-    probe.extend_from_slice(r.rest());
-    let mut cursor = std::io::Cursor::new(&probe[..]);
-    if !read(&mut cursor) {
-        return None;
+    for window in [WINDOW, usize::MAX] {
+        let take = rest.len().min(window);
+        probe.truncate(prefix);
+        probe.extend_from_slice(&rest[..take]);
+        let mut cursor = std::io::Cursor::new(&probe[..]);
+        if read(&mut cursor) {
+            let length = usize::try_from(cursor.position())
+                .ok()?
+                .checked_sub(prefix)?;
+            out.extend_from_slice(r.take(length)?);
+            return Some(());
+        }
+        if take == rest.len() {
+            break;
+        }
     }
-    let length = usize::try_from(cursor.position())
-        .ok()?
-        .checked_sub(prefix)?;
-    out.extend_from_slice(r.take(length)?);
-    Some(())
+    None
 }
 
 pub(super) fn particle(
@@ -779,12 +790,13 @@ pub(super) fn sound_holder(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Opti
         }
         return Some(());
     }
+    let id = raw.checked_sub(1)?;
     // A mod's sound event: past this hop's table, so no native id names it.
     // Sent inline by its synced name instead, which the client plays from
     // the mod's package (`audio::load_mod_sounds`).
-    if ids.to_native.map(IdSpace::SoundEvent, raw - 1).is_none()
-        && raw - 1 >= ids.to_native.count(IdSpace::SoundEvent)
-        && let Some(Some(Some(name))) = u32::try_from(raw - 1).ok().map(|id| {
+    if ids.to_native.map(IdSpace::SoundEvent, id).is_none()
+        && id >= ids.to_native.count(IdSpace::SoundEvent)
+        && let Some(Some(Some(name))) = u32::try_from(id).ok().map(|id| {
             crate::protocol::wire_registry_name(
                 crate::protocol::registries::RegistryId::SoundEvent,
                 id,
@@ -797,7 +809,7 @@ pub(super) fn sound_holder(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Opti
         out.push(0);
         return Some(());
     }
-    let moved = shifted(ids, IdSpace::SoundEvent, raw - 1)?;
+    let moved = shifted(ids, IdSpace::SoundEvent, id)?;
     write_varint(out, moved + 1);
     Some(())
 }
@@ -909,7 +921,7 @@ fn patch_774(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Option<()> {
     write_varint(out, without as i32);
 
     for _ in 0..with_payload {
-        let native = ids.to_native.map(IdSpace::DataComponentType, r.varint()?)?;
+        let native = shifted(ids, IdSpace::DataComponentType, r.varint()?)?;
         write_varint(out, native);
         match native {
             MAP_COLOR_775 => out.extend_from_slice(r.take(4)?),
@@ -932,7 +944,7 @@ fn patch_774(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Option<()> {
         }
     }
     for _ in 0..without {
-        let native = ids.to_native.map(IdSpace::DataComponentType, r.varint()?)?;
+        let native = shifted(ids, IdSpace::DataComponentType, r.varint()?)?;
         write_varint(out, native);
     }
     Some(())
@@ -1049,9 +1061,7 @@ pub(super) fn entity_data(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
         if index == 0xFF {
             return Some(out.into_boxed_slice());
         }
-        let serializer = ids
-            .to_native
-            .map(IdSpace::EntityDataSerializer, r.varint()?)?;
+        let serializer = shifted(ids, IdSpace::EntityDataSerializer, r.varint()?)?;
         write_varint(&mut out, serializer);
 
         match serializer {
@@ -1342,18 +1352,14 @@ pub(super) fn creative_slot(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     write_varint(&mut out, with_payload as i32);
     write_varint(&mut out, without as i32);
     for _ in 0..with_payload {
-        let kind = ids
-            .from_native
-            .map(IdSpace::DataComponentType, r.varint()?)?;
+        let kind = unshifted(ids, IdSpace::DataComponentType, r.varint()?)?;
         write_varint(&mut out, kind);
         let length = r.count()?;
         write_varint(&mut out, length as i32);
         out.extend_from_slice(r.take(length)?);
     }
     for _ in 0..without {
-        let kind = ids
-            .from_native
-            .map(IdSpace::DataComponentType, r.varint()?)?;
+        let kind = unshifted(ids, IdSpace::DataComponentType, r.varint()?)?;
         write_varint(&mut out, kind);
     }
     Some(out.into_boxed_slice())
@@ -2281,7 +2287,7 @@ mod tests {
         let mut body = vec![0u8; 8];
         write_varint(&mut body, changes.len() as i32);
         for (id, pos) in changes {
-            write_varlong(&mut body, ((*&id as u64) << 12 | pos) as i64);
+            write_varlong(&mut body, ((id as u64) << 12 | pos) as i64);
         }
 
         let out = section_blocks_update(ids(), &body).unwrap();
@@ -2954,6 +2960,14 @@ mod tests {
         assert_eq!(r.count(), Some(0), "the map was emptied, not the frame");
         assert_eq!(r.u8(), Some(0), "the cursor was empty already");
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn a_sound_id_that_would_underflow_is_refused() {
+        let mut body = Vec::new();
+        write_varint(&mut body, i32::MIN);
+        let mut out = Vec::new();
+        assert!(sound_holder(ids(), &mut Reader::new(&body), &mut out).is_none());
     }
 
     #[test]

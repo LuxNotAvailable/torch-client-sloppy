@@ -329,6 +329,18 @@ pub(crate) fn wire_registry_name(
         .map(|ids| ids.get(&id).cloned())
 }
 
+/// `wire_registry_name` undone: the server's id for `name`.
+pub(crate) fn wire_registry_id(
+    registry: registries::RegistryId,
+    name: &str,
+) -> Option<Option<u32>> {
+    WIRE_IDS
+        .read()
+        .unwrap()
+        .get(&registry)
+        .map(|ids| ids.iter().find_map(|(id, n)| (n == name).then_some(*id)))
+}
+
 pub(crate) fn translator() -> Option<Box<dyn azalea::connection::PacketTranslator>> {
     hop::Translator::for_protocol(session()).map(|t| Box::new(t) as Box<_>)
 }

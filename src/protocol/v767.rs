@@ -9,7 +9,7 @@ use super::entity_data;
 use super::hop::{self, HopSpec, Ids, Rewritten, body};
 use super::packets::{Direction, PacketTable, Phase};
 use super::remap::{IdSpace, Remap};
-use super::v767_items::{Unreadable, exact_components, stack, stacks_until};
+use super::v767_items::{self, Unreadable, exact_components, stack, stacks_until};
 use super::wire::{Reader, write_varint, write_varlong};
 
 use std::collections::HashMap;
@@ -57,6 +57,7 @@ pub(super) const SPEC: HopSpec = HopSpec {
         (Phase::Game, "player_position", body!(player_position)),
         (Phase::Game, "teleport_entity", teleport_entity),
         (Phase::Game, "add_entity", body!(add_entity)),
+        (Phase::Game, "remove_entities", body!(remove_entities)),
         // Same shape since 1.21.1, but attribute ids moved: 1.21.2 dropped
         // their `generic.` prefixes and the registry is sorted by name.
         (
@@ -287,6 +288,11 @@ fn login(_ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
 }
 
 fn respawn(_ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
+    // A respawn clears the level's entities; the player stays.
+    let player = PLAYER_ID.load(Ordering::Relaxed);
+    if let Some(entities) = ENTITIES.lock().unwrap().as_mut() {
+        entities.retain(|&id, _| id == player);
+    }
     let mut r = Reader::new(body);
     let mut out = Vec::with_capacity(body.len() + 2);
     spawn_info(&mut r, &mut out)?;
@@ -641,19 +647,35 @@ fn plain_stack(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// The item and count only: components changed shape across 1.21.2 to
-/// 1.21.5, and this hop has no walker back for them yet.
+/// The item, count and the components that read alike in 1.21.1
+/// (`creative_patch`); the rest are left out and reported once.
 fn creative_slot(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
+    static WARNED: AtomicBool = AtomicBool::new(false);
     let mut r = Reader::new(body);
-    let mut out = Vec::with_capacity(12);
+    let mut out = Vec::with_capacity(body.len());
     copy(&mut r, &mut out, 2)?;
     let count = r.varint()?;
     write_varint(&mut out, count);
     if count > 0 {
         // A modded item too: shifted back past 1.21.1's vanilla items.
-        write_varint(&mut out, hop::unshifted(ids, IdSpace::Item, r.varint()?)?);
-        write_varint(&mut out, 0);
-        write_varint(&mut out, 0);
+        let Some(item) = hop::unshifted(ids, IdSpace::Item, r.varint()?) else {
+            // Sent as is, the server would keep a stale slot.
+            crate::log_warn!(
+                "net",
+                "clearing a creative slot: this server has no id for what was put in it"
+            );
+            out.truncate(2);
+            write_varint(&mut out, 0);
+            return Some(out.into());
+        };
+        write_varint(&mut out, item);
+        let dropped = v767_items::creative_patch(&mut r, &mut out)?;
+        if !dropped.is_empty() && !WARNED.swap(true, Ordering::Relaxed) {
+            crate::log_warn!(
+                "net",
+                "a creative slot went to 1.21.1 without {dropped:?}: no way back for them yet"
+            );
+        }
     }
     Some(out.into())
 }
@@ -675,6 +697,9 @@ struct EntityTables {
     /// the throw that picked it isn't known at spawn).
     split: HashMap<i32, i32>,
     falling_block: Option<i32>,
+    /// A plain `Entity` type (the marker): its moves carry a type-less or
+    /// modded entity's base fields (indices 0 to 7).
+    base: Option<i32>,
 }
 
 /// Types renamed or split after 1.21.1.
@@ -700,12 +725,14 @@ fn entity_tables() -> &'static EntityTables {
             .filter_map(|(from, to)| Some((old.type_id(from)?, new.type_id(to)?)))
             .collect();
         let falling_block = old.type_id("minecraft:falling_block");
+        let base = old.type_id("minecraft:marker");
         EntityTables {
             old,
             new,
             moves,
             split,
             falling_block,
+            base,
         }
     })
 }
@@ -743,6 +770,20 @@ fn add_entity(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     };
     write_varint(&mut out, data);
     Some(out.into())
+}
+
+/// Unchanged; the gone entities' types are forgotten.
+fn remove_entities(_ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
+    let mut r = Reader::new(body);
+    let n = r.count()?;
+    let mut entities = ENTITIES.lock().unwrap();
+    for _ in 0..n {
+        let id = r.varint()?;
+        if let Some(entities) = entities.as_mut() {
+            entities.remove(&id);
+        }
+    }
+    Some(body.into())
 }
 
 /// One entity data value as 1.21.1 sent it.
@@ -838,7 +879,7 @@ fn read_value(ids: &Ids, name: &str, r: &mut Reader) -> Option<Value> {
         // registry id.
         "WOLF_VARIANT" => match r.varint()? {
             0 => return Some(Value::Stop),
-            id => write_varint(&mut out, id - 1),
+            id => write_varint(&mut out, id.checked_sub(1)?),
         },
         "PAINTING_VARIANT" => match r.varint()? {
             0 => {
@@ -882,7 +923,7 @@ fn convert(old: &str, new: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
 
 /// Entries re-indexed by the entity's generated layouts, serializers and
 /// values converted; fields 1.21.11 dropped are left out. An entity whose
-/// type isn't known (a modded one) keeps no entries.
+/// type isn't known (a modded one) keeps only its base `Entity` fields.
 fn entity_data(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     let tables = entity_tables();
     let mut r = Reader::new(body);
@@ -895,7 +936,9 @@ fn entity_data(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
         .as_ref()
         .and_then(|e| e.get(&id).copied());
     let moves = kind.and_then(|kind| tables.moves.get(&kind));
-    // A modded entity: the values this hop can read go to the mod API
+    let is_modded = moves.is_none();
+    let moves = moves.or_else(|| tables.moves.get(&tables.base?));
+    // A modded entity: the values past its base fields go to the mod API
     // (`modapi::on_entity_data`), by data index, before they're dropped.
     let mut modded: Vec<(u8, serde_json::Value)> = Vec::new();
     loop {
@@ -904,10 +947,13 @@ fn entity_data(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
             break;
         }
         let serializer = r.varint()?;
-        let old = tables
-            .old
-            .serializers
-            .get(usize::try_from(serializer).ok()?)?;
+        // A mod's serializer: its size isn't known, so the rest is lost.
+        let Some(old) = usize::try_from(serializer)
+            .ok()
+            .and_then(|i| tables.old.serializers.get(i))
+        else {
+            break;
+        };
         let (bytes, last) = match read_value(ids, old, &mut r)? {
             Value::Bytes(bytes) => (bytes, false),
             Value::Last(bytes) => (bytes, true),
@@ -915,9 +961,7 @@ fn entity_data(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
             Value::Stop => break,
         };
         let Some(moved) = moves.and_then(|m| m.get(usize::from(index))?.as_ref()) else {
-            if kind.is_none()
-                && let Some(value) = data_json(old, &bytes)
-            {
+            if is_modded && let Some(value) = data_json(old, &bytes) {
                 modded.push((index, value));
             }
             if last {
@@ -976,7 +1020,7 @@ fn data_json(serializer: &str, bytes: &[u8]) -> Option<serde_json::Value> {
         },
         "OPTIONAL_UNSIGNED_INT" | "OPTIONAL_BLOCK_STATE" => match r.varint()? {
             0 => J::Null,
-            v => json!(v - 1),
+            v => json!(v.checked_sub(1)?),
         },
         "COMPOUND_TAG" => r.nbt()?,
         _ => return None,
@@ -1008,6 +1052,10 @@ fn container_set_content(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     out.push(container);
     copy_varint(&mut r, &mut out)?;
     let count = r.count()?;
+    // Every slot and the cursor take a byte at least.
+    if count >= r.remaining() {
+        return None;
+    }
     write_varint(&mut out, count as i32);
     let max = (container == 0).then_some(99);
     let found = super::v767_items::stacks_to_end(ids, body, r.pos(), count + 1, max);
@@ -2297,9 +2345,13 @@ mod tests {
         // ...as 1.21.1's plain stacks: 3 stone, no components.
         assert_eq!(&*click, &[3, 4, 0, 5, 0, 0, 1, 0, 9, 3, 1, 0, 0, 0]);
 
-        // slot 36, one item with a component
-        let creative = creative_slot(ids, &[0, 36, 1, stone, 1, 0, 9, 9]).unwrap();
-        assert_eq!(&*creative, &[0, 36, 1, 1, 0, 0]);
+        // slot 36: damage 5 (id 3 in both), unbreakable (4, gains 1.21.1's
+        // shown flag), item_model (10: no way back, left out)
+        let creative =
+            creative_slot(ids, &[0, 36, 1, stone, 3, 0, 3, 1, 5, 4, 0, 10, 2, 1, b'x']).unwrap();
+        assert_eq!(&*creative, &[0, 36, 1, 1, 2, 0, 3, 5, 4, 1]);
+        // A payload cut short reads as nothing, not a stray slot.
+        assert!(creative_slot(ids, &[0, 36, 1, stone, 1, 0, 3, 9]).is_none());
         // A modded item, past 1.21.1's vanilla ones, goes back as it came.
         let wire = ids.to_native.count(IdSpace::Item) + 5;
         let native = hop::shifted(ids, IdSpace::Item, wire).unwrap();
@@ -2362,11 +2414,76 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_entity_keeps_no_data() {
+    fn an_unknown_entity_keeps_its_base_fields_only() {
         let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
         *ENTITIES.lock().unwrap() = Some(HashMap::new());
-        let out = entity_data(Hop::v767().ids(), &[42, 0, 0, 5, 0xFF]).unwrap();
-        assert_eq!(&*out, &[42, 0xFF]);
+        let byte = entity_tables().new.serializer_id("BYTE").unwrap() as u8;
+        let int = entity_tables().old.serializer_id("INT").unwrap() as u8;
+        // flags 5, then a mod's INT at index 20
+        let out = entity_data(Hop::v767().ids(), &[42, 0, 0, 5, 20, int, 7, 0xFF]).unwrap();
+        assert_eq!(&*out, &[42, 0, byte, 5, 0xFF]);
+    }
+
+    #[test]
+    fn a_modded_entitys_base_fields_survive() {
+        let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = Hop::v767().ids();
+        let modded = ids.to_native.count(IdSpace::EntityType) + 3;
+        *ENTITIES.lock().unwrap() = Some(HashMap::new());
+        let _: azalea_protocol::packets::game::c_add_entity::ClientboundAddEntity =
+            through("add_entity", &spawn_1_21_1(modded));
+        assert_eq!(
+            ENTITIES.lock().unwrap().as_ref().unwrap().get(&9),
+            Some(&modded)
+        );
+        let byte = entity_tables().new.serializer_id("BYTE").unwrap() as u8;
+        let int = entity_tables().old.serializer_id("INT").unwrap() as u8;
+        let out = entity_data(ids, &[9, 0, 0, 5, 20, int, 7, 0xFF]).unwrap();
+        assert_eq!(&*out, &[9, 0, byte, 5, 0xFF]);
+        // Gone, its type is forgotten.
+        remove_entities(ids, &[1, 9]).unwrap();
+        assert!(ENTITIES.lock().unwrap().as_ref().unwrap().get(&9).is_none());
+    }
+
+    #[test]
+    fn a_mod_serializer_ends_the_data_with_what_was_read() {
+        let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        *ENTITIES.lock().unwrap() = Some(HashMap::new());
+        let byte = entity_tables().new.serializer_id("BYTE").unwrap() as u8;
+        // flags 5, then index 1 under serializer 200 (unknown), then junk
+        let body = [42, 0, 0, 5, 1, 0xC8, 0x01, 0xAB, 0xCD];
+        let out = entity_data(Hop::v767().ids(), &body).unwrap();
+        assert_eq!(&*out, &[42, 0, byte, 5, 0xFF]);
+    }
+
+    #[test]
+    fn hostile_numbers_are_refused_not_panicked_on() {
+        let ids = Hop::v767().ids();
+        let mut min = Vec::new();
+        write_varint(&mut min, i32::MIN);
+        assert!(data_json("OPTIONAL_UNSIGNED_INT", &min).is_none());
+        // A million slots in a handful of bytes.
+        let mut set = vec![0, 0];
+        write_varint(&mut set, 1_000_000);
+        set.extend_from_slice(&[0; 8]);
+        assert!(container_set_content(ids, &set).is_none());
+    }
+
+    #[test]
+    fn a_long_run_of_stacks_is_searched_without_overflow() {
+        let ids = Hop::v767().ids();
+        // 100k empty slots: looped, not recursed.
+        let empties = vec![0u8; 100_000];
+        let found = v767_items::stacks_to_end(ids, &empties, 0, 100_000, None).unwrap();
+        assert_eq!(found.len(), 100_000);
+        // More slots than bytes can hold.
+        assert!(v767_items::stacks_to_end(ids, &empties, 0, 100_001, None).is_none());
+        // Thousands of stone stacks nest too deep: given up on, not a crash.
+        // (count 1, 1.21.1's stone, no components)
+        let stacks: Vec<u8> = (0..5000).flat_map(|_| [1, 1, 0, 0]).collect();
+        assert!(v767_items::stacks_to_end(ids, &stacks, 0, 5000, None).is_none());
+        let few: Vec<u8> = (0..500).flat_map(|_| [1, 1, 0, 0]).collect();
+        assert!(v767_items::stacks_to_end(ids, &few, 0, 500, None).is_some());
     }
 
     #[test]

@@ -40,6 +40,8 @@ type Walk = Result<(), Unreadable>;
 struct Names {
     old: Vec<String>,
     new: HashMap<String, i32>,
+    /// 1.21.11's names by id.
+    new_names: Vec<String>,
 }
 
 fn names() -> &'static Names {
@@ -49,12 +51,17 @@ fn names() -> &'static Names {
             serde_json::from_str(json).expect("embedded component names")
         };
         let old = parse(include_str!("data/data_component_type-1.21.1.json"));
-        let new = parse(include_str!("data/data_component_type-1.21.11.json"))
-            .into_iter()
+        let new_names = parse(include_str!("data/data_component_type-1.21.11.json"));
+        let new = new_names
+            .iter()
             .enumerate()
-            .map(|(id, name)| (name, id as i32))
+            .map(|(id, name)| (name.clone(), id as i32))
             .collect();
-        Names { old, new }
+        Names {
+            old,
+            new,
+            new_names,
+        }
     })
 }
 
@@ -148,7 +155,7 @@ fn block_set(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Walk {
     if n == 0 {
         return hop::identifier(r, out).need();
     }
-    for _ in 0..n - 1 {
+    for _ in 0..n.checked_sub(1).need()? {
         moved(ids, IdSpace::Block, r, out)?;
     }
     Ok(())
@@ -195,6 +202,10 @@ pub(super) fn stack(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Walk {
 /// Reading budget for a `Search`: steps over one packet, so a hopeless one
 /// gives up instead of searching on.
 const SEARCH_STEPS: usize = 200_000;
+
+/// Nesting cap for a `Search` (non-empty stacks plus components): each
+/// level recurses, so a hostile packet would overflow the stack.
+const SEARCH_DEPTH: usize = 1024;
 
 /// A guess at a mod component's encoding. Most are one of these: a marker,
 /// a number, a few fixed bytes, an NBT tag or a string.
@@ -300,6 +311,10 @@ pub(super) fn stacks_until(
     max_count: Option<i32>,
     ends_here: &dyn Fn(usize) -> bool,
 ) -> Option<(Vec<u8>, usize)> {
+    // Every stack takes a byte at least.
+    if n > buf.len().saturating_sub(start) {
+        return None;
+    }
     let mut search = Search {
         ids,
         buf,
@@ -308,6 +323,7 @@ pub(super) fn stacks_until(
         slots_memo: HashMap::new(),
         patch_memo: HashMap::new(),
         steps: SEARCH_STEPS,
+        depth: 0,
     };
     let best = search.slots(start, n)?;
     let mut cache = LEARNED.lock().unwrap();
@@ -356,6 +372,7 @@ struct Search<'a, 'i> {
     /// `(position, components left, removed, stacks left)`.
     patch_memo: HashMap<(usize, usize, usize, usize), Option<Rc<PatchTail>>>,
     steps: usize,
+    depth: usize,
 }
 
 impl<'a> Search<'a, '_> {
@@ -375,6 +392,10 @@ impl<'a> Search<'a, '_> {
         if let Some(done) = self.slots_memo.get(&(at, n)) {
             return done.clone();
         }
+        // Too deep isn't remembered: a shallower path may still fit.
+        if self.depth >= SEARCH_DEPTH {
+            return None;
+        }
         self.step()?;
         let found = if n == 0 {
             (self.ends_here)(at).then(|| {
@@ -385,26 +406,34 @@ impl<'a> Search<'a, '_> {
                 })
             })
         } else {
-            self.slot(at, n).map(Rc::new)
+            self.depth += 1;
+            let found = self.slot(at, n).map(Rc::new);
+            self.depth -= 1;
+            found
         };
         self.slots_memo.insert((at, n), found.clone());
         found
     }
 
-    fn slot(&mut self, at: usize, n: usize) -> Option<Slots> {
+    fn slot(&mut self, at: usize, mut n: usize) -> Option<Slots> {
         let mut r = self.reader(at)?;
-        let count = r.varint()?;
         let mut bytes = Vec::new();
-        write_varint(&mut bytes, count);
-        if count <= 0 {
-            let rest = self.slots(r.pos(), n - 1)?;
-            bytes.extend_from_slice(&rest.bytes);
-            return Some(Slots {
-                bytes,
-                score: rest.score.clone(),
-                end: rest.end,
-            });
+        let mut count = r.varint()?;
+        // Empty stacks read one way only: looped, not recursed.
+        while count <= 0 {
+            write_varint(&mut bytes, count);
+            n -= 1;
+            if n == 0 {
+                let rest = self.slots(r.pos(), 0)?;
+                return Some(Slots {
+                    bytes,
+                    score: rest.score.clone(),
+                    end: rest.end,
+                });
+            }
+            count = r.varint()?;
         }
+        write_varint(&mut bytes, count);
         if self.max_count.is_some_and(|max| count > max) {
             return None;
         }
@@ -450,9 +479,14 @@ impl<'a> Search<'a, '_> {
         if let Some(done) = self.patch_memo.get(&key) {
             return done.clone();
         }
+        if self.depth >= SEARCH_DEPTH {
+            return None;
+        }
         self.step()?;
         let mark = seen.len();
+        self.depth += 1;
         let found = self.patch_step(at, left, removed, slots, seen).map(Rc::new);
+        self.depth -= 1;
         seen.truncate(mark);
         self.patch_memo.insert(key, found.clone());
         found
@@ -557,6 +591,99 @@ fn component_name(id: i32) -> Result<String, Unreadable> {
         Some(name) => name.need(),
         None => names().old.get(id as usize).cloned().need(),
     }
+}
+
+/// A component's id as the server numbers it: its synced registry's, else
+/// vanilla 1.21.1's. `component_name` undone.
+fn wire_component_id(name: &str) -> Option<i32> {
+    let id = match crate::protocol::wire_registry_id(RegistryId::DataComponentType, name) {
+        Some(id) => id?,
+        None => names().old.iter().position(|n| n == name)? as u32,
+    };
+    i32::try_from(id).ok()
+}
+
+/// 1.21.11 components whose bytes 1.21.1 reads alike (`component`'s
+/// `same` arms with no registry id inside).
+const SAME_BYTES: [&str; 22] = [
+    "minecraft:max_stack_size",
+    "minecraft:max_damage",
+    "minecraft:damage",
+    "minecraft:repair_cost",
+    "minecraft:rarity",
+    "minecraft:map_id",
+    "minecraft:map_post_processing",
+    "minecraft:base_color",
+    "minecraft:ominous_bottle_amplifier",
+    "minecraft:map_color",
+    "minecraft:enchantment_glint_override",
+    "minecraft:creative_slot_lock",
+    "minecraft:custom_name",
+    "minecraft:item_name",
+    "minecraft:lore",
+    "minecraft:note_block_sound",
+    "minecraft:custom_data",
+    "minecraft:intangible_projectile",
+    "minecraft:map_decorations",
+    "minecraft:debug_stick_state",
+    "minecraft:recipes",
+    "minecraft:container_loot",
+];
+
+/// As `SAME_BYTES`, then 1.21.1's `show_in_tooltip` flag.
+const FLAGGED: [&str; 4] = [
+    "minecraft:enchantments",
+    "minecraft:stored_enchantments",
+    "minecraft:unbreakable",
+    "minecraft:dyed_color",
+];
+
+/// A creative slot's patch as 1.21.11 sends it (each component's bytes
+/// length-prefixed) in 1.21.1's shape. Components without a way back are
+/// left out: their names, for the caller to report.
+pub(super) fn creative_patch(r: &mut Reader, out: &mut Vec<u8>) -> Option<Vec<String>> {
+    let name_of = |id: i32| names().new_names.get(usize::try_from(id).ok()?);
+    let added = r.count()?;
+    let removed = r.count()?;
+    let mut entries = Vec::new();
+    let mut dropped = Vec::new();
+    for _ in 0..added {
+        let id = r.varint()?;
+        let len = r.count()?;
+        let body = r.take(len)?;
+        let name = name_of(id);
+        let back = name.and_then(|name| {
+            let wire = wire_component_id(name)?;
+            let mut bytes = body.to_vec();
+            if FLAGGED.contains(&name.as_str()) {
+                // shown: `tooltip_display` isn't carried back
+                bytes.push(1);
+            } else if !SAME_BYTES.contains(&name.as_str()) {
+                return None;
+            }
+            Some((wire, bytes))
+        });
+        match back {
+            Some(entry) => entries.push(entry),
+            None => dropped.push(name.cloned().unwrap_or_else(|| id.to_string())),
+        }
+    }
+    let mut gone = Vec::new();
+    for _ in 0..removed {
+        let id = r.varint()?;
+        // A removal 1.21.1 has no id for changes nothing there.
+        gone.extend(name_of(id).and_then(|name| wire_component_id(name)));
+    }
+    write_varint(out, entries.len() as i32);
+    write_varint(out, gone.len() as i32);
+    for (id, body) in entries {
+        write_varint(out, id);
+        out.extend_from_slice(&body);
+    }
+    for id in gone {
+        write_varint(out, id);
+    }
+    Some(dropped)
 }
 
 /// What `tooltip_display` should say, gathered over one patch.

@@ -136,17 +136,32 @@ impl RegistryTable {
         RegistryTable::from_ids(names.into_iter().enumerate().map(|(id, n)| (id as u32, n)))
     }
 
-    /// From `(id, name)` pairs in any order; IDs left out name nothing.
+    /// From `(id, name)` pairs in any order; IDs left out name nothing. An
+    /// ID far past the entry count (a hostile snapshot) is dropped, so the
+    /// table can't grow past `2 * count + 1024`.
     pub(crate) fn from_ids(entries: impl IntoIterator<Item = (u32, Identifier)>) -> RegistryTable {
+        let entries: Vec<(u32, Identifier)> = entries.into_iter().collect();
+        let limit = entries.len().saturating_mul(2).saturating_add(1024);
         let mut names = Vec::new();
         let mut ids = HashMap::new();
+        let mut dropped = 0;
         for (id, name) in entries {
             let slot = id as usize;
+            if slot >= limit {
+                dropped += 1;
+                continue;
+            }
             if names.len() <= slot {
                 names.resize(slot + 1, None);
             }
             ids.insert(name.clone(), id);
             names[slot] = Some(name);
+        }
+        if dropped > 0 {
+            crate::log_warn!(
+                "proto",
+                "a registry snapshot had {dropped} id(s) out of range: dropped"
+            );
         }
         RegistryTable { names, ids }
     }
@@ -263,6 +278,17 @@ mod tests {
         assert_eq!(items.name(0).unwrap().to_string(), "minecraft:air");
         assert!(items.name(1).is_none());
         assert_eq!(items.id(&Identifier::new("examplemod:gear")), Some(2));
+    }
+
+    #[test]
+    fn a_hostile_snapshot_id_is_dropped_not_allocated() {
+        let table = RegistryTable::from_ids([
+            (u32::MAX, Identifier::new("examplemod:huge")),
+            (1, Identifier::new("examplemod:gear")),
+        ]);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.id(&Identifier::new("examplemod:huge")), None);
+        assert_eq!(table.name(1).unwrap().to_string(), "examplemod:gear");
     }
 
     #[test]

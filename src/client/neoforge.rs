@@ -127,15 +127,11 @@ struct Outcome {
 
 #[derive(Default)]
 struct Retry {
-    address: Option<String>,
     attempts: u32,
 }
 
 static HANDSHAKE: Mutex<Option<Handshake>> = Mutex::new(None);
-static RETRY: Mutex<Retry> = Mutex::new(Retry {
-    address: None,
-    attempts: 0,
-});
+static RETRY: Mutex<Retry> = Mutex::new(Retry { attempts: 0 });
 
 /// A connection to `address` starts: claim what it taught before.
 pub(crate) fn begin(address: &str) {
@@ -171,7 +167,6 @@ pub(crate) fn take_retry() -> Option<String> {
                 "reconnecting to {address} with the learned channels (try {})",
                 retry.attempts
             );
-            retry.address = Some(address.clone());
             Some(address)
         }
         _ => {
@@ -197,7 +192,22 @@ pub(crate) struct NeoForgePlugin;
 
 impl azalea::app::Plugin for NeoForgePlugin {
     fn build(&self, app: &mut azalea::app::App) {
-        app.add_observer(on_config_payload);
+        app.add_observer(on_config_payload)
+            .add_systems(azalea::app::Update, on_config_finished);
+    }
+}
+
+/// A later configuration phase (after `start_configuration`) registers anew.
+fn on_config_finished(mut events: MessageReader<azalea::packet::config::ReceiveConfigPacketEvent>) {
+    use azalea_protocol::packets::config::ClientboundConfigPacket;
+    for event in events.read() {
+        if matches!(
+            *event.packet,
+            ClientboundConfigPacket::FinishConfiguration(_)
+        ) && let Some(h) = HANDSHAKE.lock().unwrap().as_mut()
+        {
+            h.registered = false;
+        }
     }
 }
 
@@ -252,9 +262,14 @@ impl Handshake {
                 ));
             }
             "neoforge:register" => {
-                self.server = wire::read_query(data).unwrap_or_default();
+                self.server = wire::read_query(data).unwrap_or_else(|| {
+                    log_warn!("neoforge", "the server's channel query did not read");
+                    Vec::new()
+                });
+                // Only the 1.21.1 hop reads the open (`v767::custom_payload`).
+                let screens = crate::protocol::session() == 767;
                 out.replies
-                    .push(("neoforge:register", wire::query(&self.offers())));
+                    .push(("neoforge:register", wire::query(&self.offers(screens))));
             }
             "neoforge:network" => {
                 let Some(setup) = wire::network_setup(data) else {
@@ -383,7 +398,7 @@ impl Handshake {
     /// The `neoforge:register` answer: NeoForge's channels this client
     /// handles, then the learned ones. Learned channels are offered in
     /// both phases as optional, so the phase without them drops them.
-    fn offers(&self) -> Vec<(i32, Vec<Offer>)> {
+    fn offers(&self, screens: bool) -> Vec<(i32, Vec<Offer>)> {
         let learned = self.claims.iter().map(|claim| Offer {
             id: claim.id.clone(),
             version: claim.version.clone(),
@@ -405,7 +420,12 @@ impl Handshake {
                 CONFIGURATION,
                 own(&OWN).chain(learned.clone()).collect::<Vec<_>>(),
             ),
-            (PLAY, learned.chain(own(&OWN_PLAY)).collect()),
+            (
+                PLAY,
+                learned
+                    .chain(own(if screens { &OWN_PLAY } else { &[] }))
+                    .collect(),
+            ),
         ];
         // The server's other channels, echoed as it registered them: some
         // mods send their payloads without checking the client agreed
@@ -455,11 +475,8 @@ fn learn(claims: &mut Vec<Claim>, channel: &str, reason: &FormattedText) -> bool
                 // argument it is depends on the side that ran the check
                 // (1.21.1 names it first).
                 "version.mismatch" => {
-                    let ours = at.map(|i| claims[i].version.as_str());
-                    let theirs = [arg(1), arg(0)]
-                        .into_iter()
-                        .flatten()
-                        .find(|v| Some(*v) != ours);
+                    let ours = at.map_or(OWN_VERSION, |i| claims[i].version.as_str());
+                    let theirs = [arg(1), arg(0)].into_iter().flatten().find(|v| *v != ours);
                     (None, theirs)
                 }
                 _ => return false,
@@ -652,7 +669,7 @@ mod tests {
         assert!(listening.contains(&"irons_lib:sync_patreon_data".to_string()));
         assert!(h.receive("minecraft:register", b"").replies.is_empty());
 
-        let offers = h.offers();
+        let offers = h.offers(true);
         assert_eq!(offers[0].0, CONFIGURATION);
         assert_eq!(offers[0].1.len(), OWN.len() + 1);
         assert_eq!(offers[1].0, PLAY);
@@ -665,6 +682,13 @@ mod tests {
                 .any(|o| o.id == "neoforge:advanced_open_screen")
         );
         assert!(offers.iter().all(|(_, o)| o.iter().all(|o| o.optional)));
+        // No other hop reads it: claimed there, the server's open is lost.
+        assert!(
+            !h.offers(false)[1]
+                .1
+                .iter()
+                .any(|o| o.id == "neoforge:advanced_open_screen")
+        );
         let answer = h.receive("neoforge:register", b"");
         assert_eq!(answer.replies[0].0, "neoforge:register");
     }
