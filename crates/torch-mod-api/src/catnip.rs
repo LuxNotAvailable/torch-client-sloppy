@@ -7,7 +7,7 @@
 
 use crate::Value;
 use crate::mc::direction::{Axis, AxisDirection, Direction, Mirror};
-use crate::mc::java::{JMath, JavaRandom};
+use crate::mc::java::{JMath, Lcg48};
 use crate::mc::mth::Mth;
 use crate::mc::nbt::CompoundTag;
 use crate::mc::vec::{BlockPos, Vec3};
@@ -479,7 +479,7 @@ impl VecHelper {
         Vec3::at_lower_corner_of(p).add_xyz(0.5, 0.5, 0.5)
     }
 
-    pub fn offset_randomly(v: Vec3, r: &mut JavaRandom, radius: f32) -> Vec3 {
+    pub fn offset_randomly<const L: bool>(v: Vec3, r: &mut Lcg48<L>, radius: f32) -> Vec3 {
         let mut n = || ((r.next_float() - 0.5) * 2.0 * radius) as f64;
         let (x, y, z) = (n(), n(), n());
         Vec3::new(v.x + x, v.y + y, v.z + z)

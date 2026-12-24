@@ -3,6 +3,9 @@
 //! by renaming it, not by rewriting it. `use torch_mod_api::prelude::*`
 //! brings them all in.
 //!
+//! Parity target: Minecraft 1.21.1 (and the JOML 1.10.5 it ships). A
+//! helper from newer vanilla says so in its doc.
+//!
 //! Naming: Java `Class.methodName(..)` is `Class::method_name(..)`; an
 //! instance call `v.methodName(..)` is `v.method_name(..)`. Where Java
 //! overloads by argument type, Rust has one name per form, listed in the

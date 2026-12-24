@@ -434,15 +434,16 @@ impl Rotation {
     }
 
     /// `rotate(rotation, positionCount)`: a 16-step rotation (signs,
-    /// skulls).
+    /// skulls). `None` gives `rotation` back as is; the others panic on a
+    /// count of 0, as Java throws.
     pub fn rotate_count(self, rotation: i32, count: i32) -> i32 {
         let q = match self {
-            Rotation::None => 0,
+            Rotation::None => return rotation,
             Rotation::Clockwise90 => count / 4,
             Rotation::Clockwise180 => count / 2,
-            Rotation::Counterclockwise90 => count * 3 / 4,
+            Rotation::Counterclockwise90 => count.wrapping_mul(3) / 4,
         };
-        (rotation + q) % count
+        rotation.wrapping_add(q).wrapping_rem(count)
     }
 }
 
@@ -462,6 +463,29 @@ impl Mirror {
             _ => d,
         }
     }
+
+    /// `mirror(rotation, positionCount)`: a 16-step rotation mirrored.
+    pub fn mirror_count(self, rotation: i32, count: i32) -> i32 {
+        let half = count / 2;
+        let r = if rotation > half {
+            rotation.wrapping_sub(count)
+        } else {
+            rotation
+        };
+        match self {
+            Mirror::None => rotation,
+            Mirror::LeftRight => half.wrapping_sub(r).wrapping_add(count).wrapping_rem(count),
+            Mirror::FrontBack => count.wrapping_sub(r).wrapping_rem(count),
+        }
+    }
+
+    /// `getRotation(direction)`: the turn that mirroring gives a facing.
+    pub fn get_rotation(self, d: Direction) -> Rotation {
+        match (self, d.get_axis()) {
+            (Mirror::FrontBack, Axis::X) | (Mirror::LeftRight, Axis::Z) => Rotation::Clockwise180,
+            _ => Rotation::None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +500,33 @@ mod tests {
         assert_eq!(Direction::get_nearest(1.0, 1.0, 0.0), Direction::Up);
         // Java's MIN_VALUE is a denormal: a tiny push still counts.
         assert_eq!(Direction::get_nearest(1e-40, 0.0, 0.0), Direction::East);
+    }
+
+    #[test]
+    fn counted_rotations_match_vanilla() {
+        // Rotation.NONE.rotate(5, 0) 5 (no division); CLOCKWISE_90.rotate(15, 16) 3.
+        assert_eq!(Rotation::None.rotate_count(5, 0), 5);
+        assert_eq!(Rotation::Clockwise90.rotate_count(15, 16), 3);
+        assert_eq!(Rotation::Counterclockwise90.rotate_count(1, 16), 13);
+        // Mirror.LEFT_RIGHT.mirror(3, 16) (8 - 3 + 16) % 16 = 5; mirror(12, 16): 12 > 8,
+        // r = -4, (8 + 4 + 16) % 16 = 12. FRONT_BACK.mirror(3, 16) 13, mirror(0, 16) 0.
+        assert_eq!(Mirror::LeftRight.mirror_count(3, 16), 5);
+        assert_eq!(Mirror::LeftRight.mirror_count(12, 16), 12);
+        assert_eq!(Mirror::FrontBack.mirror_count(3, 16), 13);
+        assert_eq!(Mirror::FrontBack.mirror_count(0, 16), 0);
+        assert_eq!(Mirror::None.mirror_count(7, 0), 7);
+        assert_eq!(
+            Mirror::LeftRight.get_rotation(Direction::North),
+            Rotation::Clockwise180
+        );
+        assert_eq!(
+            Mirror::LeftRight.get_rotation(Direction::East),
+            Rotation::None
+        );
+        assert_eq!(
+            Mirror::FrontBack.get_rotation(Direction::East),
+            Rotation::Clockwise180
+        );
     }
 
     #[test]

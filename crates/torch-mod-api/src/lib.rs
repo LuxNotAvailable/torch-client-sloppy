@@ -1113,7 +1113,9 @@ pub mod prelude {
     pub use crate::mc::StateProps;
     pub use crate::mc::color::{Abgr32, Argb32, Color};
     pub use crate::mc::direction::{Axis, AxisDirection, Direction, Mirror, Plane, Rotation};
-    pub use crate::mc::java::{JMath, JavaRandom, RandomSource, string_hash};
+    pub use crate::mc::java::{
+        JMath, JavaRandom, LegacyRandomSource, PositionalRandomFactory, RandomSource, string_hash,
+    };
     pub use crate::mc::mth::Mth;
     pub use crate::mc::nbt::{CompoundTag, ItemStack, ListTag, NBTHelper, NbtUtils};
     pub use crate::mc::pose::{
@@ -1277,6 +1279,10 @@ pub mod abi {
 }
 
 /// Exports a [`Plugin`] for the host: `export_plugin!(MyPlugin::default())`.
+///
+/// A panic traps the plugin: the host drops that call and restarts the
+/// plugin (`$make` runs again, all state is lost), and turns it off after
+/// a few failed calls.
 #[macro_export]
 macro_rules! export_plugin {
     ($make:expr) => {

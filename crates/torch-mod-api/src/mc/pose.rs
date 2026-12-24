@@ -133,34 +133,29 @@ impl Quaternion {
             .mul(Quaternion::rotation_x(x))
     }
 
-    /// `rotationTo(from, to)`: the shortest turn from one vector to another.
+    /// `rotationTo(from, to)`: the shortest turn from one vector to another,
+    /// as JOML 1.10.5 computes it. Opposite vectors give JOML's
+    /// `(fy, -fx, 0, 0)` (or `(0, fz, -fy, 0)`), not normalised.
     pub fn rotation_to(from: [f32; 3], to: [f32; 3]) -> Quaternion {
-        let n = |v: [f32; 3]| {
-            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            v.map(|c| c / l)
-        };
-        let (a, b) = (n(from), n(to));
-        let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let inv = |v: [f32; 3]| 1.0 / (v[0] * v[0] + (v[1] * v[1] + v[2] * v[2])).sqrt();
+        let (fl, tl) = (inv(from), inv(to));
+        let [fx, fy, fz] = from.map(|c| c * fl);
+        let [tx, ty, tz] = to.map(|c| c * tl);
+        let dot = fx * tx + fy * ty + fz * tz;
         if dot < -1.0 + 1e-6 {
-            // Opposite: half a turn about any perpendicular.
-            let p = if a[0].abs() < 0.9 {
-                [1.0, 0.0, 0.0]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let c = [
-                a[1] * p[2] - a[2] * p[1],
-                a[2] * p[0] - a[0] * p[2],
-                a[0] * p[1] - a[1] * p[0],
-            ];
-            return Quaternion::angle_axis(std::f32::consts::PI, n(c));
+            if fy * fy + fx * fx == 0.0 {
+                return Quaternion::new(0.0, fz, -fy, 0.0);
+            }
+            return Quaternion::new(fy, -fx, 0.0, 0.0);
         }
-        let c = [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ];
-        Quaternion::new(c[0], c[1], c[2], 1.0 + dot).normalize()
+        let sd2 = ((1.0 + dot) * 2.0).sqrt();
+        let isd2 = 1.0 / sd2;
+        let x = (fy * tz - fz * ty) * isd2;
+        let y = (fz * tx - fx * tz) * isd2;
+        let z = (fx * ty - fy * tx) * isd2;
+        let w = sd2 * 0.5;
+        let n = 1.0 / (x * x + (y * y + (z * z + w * w))).sqrt();
+        Quaternion::new(x * n, y * n, z * n, w * n)
     }
 
     pub fn normalize(self) -> Quaternion {
@@ -244,8 +239,12 @@ impl MathAxis {
         MathAxis(v)
     }
 
+    /// `rotation(radians)`: `rotationAxis`, which normalises the axis
+    /// (`Axis.of(new Vector3f(0, 2, 0))` turns as `YP` does).
     pub fn rotation(self, radians: f32) -> Quaternion {
-        Quaternion::angle_axis(radians, self)
+        let [x, y, z] = self.0;
+        let inv = 1.0 / (x * x + y * y + z * z).sqrt();
+        Quaternion::angle_axis(radians, [x * inv, y * inv, z * inv])
     }
 
     pub fn rotation_degrees(self, degrees: f32) -> Quaternion {
@@ -868,6 +867,30 @@ mod tests {
         assert!(close(api(&t, [8.0; 3]), [8.0; 3]));
         // Y +90: +X turns to -Z.
         assert!(close(api(&t, [16.0, 8.0, 8.0]), [8.0, 8.0, 0.0]));
+    }
+
+    #[test]
+    fn rotation_to_matches_joml() {
+        // floatToIntBits of new Quaternionf().rotationTo(1, 2, 3, -1, 0.5f, 2), JOML 1.10.5.
+        let q = Quaternion::rotation_to([1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]);
+        let bits = [q.x, q.y, q.z, q.w].map(|f| f.to_bits() as i32);
+        assert_eq!(
+            bits,
+            [1_042_412_206, -1_096_682_835, 1_042_412_206, 1_064_043_167]
+        );
+        // Opposite: rotationTo(1, 1, 0, -1, -1, 0) (0.7071, -0.7071, 0, 0);
+        // rotationTo(0, 0, 2, 0, 0, -1) (0, 1, -0, 0).
+        let q = Quaternion::rotation_to([1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]);
+        assert!(
+            (q.x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6
+                && (q.y + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6
+        );
+        assert_eq!((q.z, q.w), (0.0, 0.0));
+        let q = Quaternion::rotation_to([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]);
+        assert_eq!([q.x, q.y, q.z, q.w], [0.0, 1.0, 0.0, 0.0]);
+        // rotationAxis(1f, (0, 2, 0)): y 0.47942555, w 0.87758255.
+        let q = MathAxis::of([0.0, 2.0, 0.0]).rotation(1.0);
+        assert!((q.y - 0.479_425_55).abs() < 1e-7 && (q.w - 0.877_582_55).abs() < 1e-7);
     }
 
     #[test]

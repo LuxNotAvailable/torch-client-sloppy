@@ -123,10 +123,27 @@ impl<'a> Reader<'a> {
         self.nbt_payload(kind, 0)
     }
 
+    /// `DataInput.readUTF`: a u16 byte length, then modified UTF-8 (UTF-16
+    /// units, NUL as `C0 80`). Malformed bytes fail the read, as Java
+    /// throws; a lone surrogate becomes U+FFFD (Rust strings can't hold it).
     fn nbt_string(&mut self) -> Option<String> {
         let len = u16::from_be_bytes(self.array()?) as usize;
-        // Modified UTF-8: close enough to UTF-8 for ids and text.
-        Some(String::from_utf8_lossy(self.bytes(len)?).into_owned())
+        let mut b = self.bytes(len)?.iter().copied();
+        let mut units = Vec::with_capacity(len);
+        while let Some(c) = b.next() {
+            let mut tail = || {
+                b.next()
+                    .filter(|t| t & 0xC0 == 0x80)
+                    .map(|t| u16::from(t & 0x3F))
+            };
+            units.push(match c >> 4 {
+                0..=7 => u16::from(c),
+                12 | 13 => u16::from(c & 0x1F) << 6 | tail()?,
+                14 => u16::from(c & 0x0F) << 12 | tail()? << 6 | tail()?,
+                _ => return None,
+            });
+        }
+        Some(String::from_utf16_lossy(&units))
     }
 
     fn count(&mut self) -> Option<usize> {
@@ -137,14 +154,16 @@ impl<'a> Reader<'a> {
         if depth > 64 {
             return None;
         }
-        let number = |v: f64| serde_json::Number::from_f64(v).map(Value::Number);
+        // JSON has no NaN or infinity: that tag reads as `Null`, the rest
+        // survives.
+        let number = |v: f64| serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
         Some(match kind {
             1 => Value::from(self.u8()? as i8),
             2 => Value::from(self.i16()?),
             3 => Value::from(self.i32()?),
             4 => Value::from(self.i64()?),
-            5 => number(f64::from(self.f32()?))?,
-            6 => number(self.f64()?)?,
+            5 => number(f64::from(self.f32()?)),
+            6 => number(self.f64()?),
             7 => {
                 let n = self.count()?;
                 Value::Array(
@@ -210,7 +229,8 @@ pub enum Tag {
     Double(f64),
     ByteArray(Vec<i8>),
     String(String),
-    /// Elements of one type (Java's `ListTag`).
+    /// Elements of one type (Java's `ListTag`; [`Writer::nbt`] skips any
+    /// not of the first's type, as `ListTag.add` refuses them).
     List(Vec<Tag>),
     /// Entries in order (Java's `CompoundTag`).
     Compound(Vec<(String, Tag)>),
@@ -249,11 +269,22 @@ impl From<&str> for Tag {
     }
 }
 
-impl From<i32> for Tag {
-    fn from(v: i32) -> Tag {
-        Tag::Int(v)
+impl From<String> for Tag {
+    fn from(v: String) -> Tag {
+        Tag::String(v)
     }
 }
+
+macro_rules! tag_from {
+    ($($t:ty => $v:ident),*) => {$(
+        impl From<$t> for Tag {
+            fn from(v: $t) -> Tag {
+                Tag::$v(v)
+            }
+        }
+    )*};
+}
+tag_from!(i8 => Byte, i16 => Short, i32 => Int, i64 => Long, f32 => Float, f64 => Double);
 
 impl From<bool> for Tag {
     /// Java's `putBoolean`: a byte.
@@ -335,8 +366,14 @@ impl Writer {
         }
     }
 
-    /// `writeUtf`: a VarInt length in bytes, then UTF-8.
+    /// `writeUtf`: a VarInt length in bytes, then UTF-8. Java throws past
+    /// 32767 UTF-16 units; here that's a debug assert, and the server
+    /// rejects the packet.
     pub fn string(&mut self, v: &str) -> &mut Self {
+        debug_assert!(
+            v.encode_utf16().count() <= 32767,
+            "writeUtf: string too big (max 32767 characters)"
+        );
         self.varint(v.len() as i32);
         self.bytes.extend(v.as_bytes());
         self
@@ -371,11 +408,34 @@ impl Writer {
         self.u8(0)
     }
 
+    /// `DataOutput.writeUTF`: modified UTF-8 (UTF-16 units, NUL as
+    /// `C0 80`). Java throws past 65535 bytes; this cuts the string at the
+    /// last whole character that fits, so the stream stays readable.
     fn nbt_string(&mut self, v: &str) -> &mut Self {
-        // Modified UTF-8 matches UTF-8 for text without NULs or astral
-        // characters: ids and the like.
-        self.bytes.extend((v.len() as u16).to_be_bytes());
-        self.bytes.extend(v.as_bytes());
+        let mut out = Vec::with_capacity(v.len());
+        for ch in v.chars() {
+            let at = out.len();
+            for u in ch.encode_utf16(&mut [0; 2]) {
+                let u = *u as u32;
+                match u {
+                    1..=0x7F => out.push(u as u8),
+                    0 | 0x80..=0x7FF => {
+                        out.extend([0xC0 | (u >> 6) as u8, 0x80 | (u & 0x3F) as u8])
+                    }
+                    _ => out.extend([
+                        0xE0 | (u >> 12) as u8,
+                        0x80 | ((u >> 6) & 0x3F) as u8,
+                        0x80 | (u & 0x3F) as u8,
+                    ]),
+                }
+            }
+            if out.len() > usize::from(u16::MAX) {
+                out.truncate(at);
+                break;
+            }
+        }
+        self.bytes.extend((out.len() as u16).to_be_bytes());
+        self.bytes.extend(out);
         self
     }
 
@@ -395,9 +455,12 @@ impl Writer {
             Tag::String(v) => self.nbt_string(v),
             Tag::List(v) => {
                 // An empty list is of `END`, as Java writes it.
-                self.u8(v.first().map_or(0, Tag::id));
-                self.i32(v.len() as i32);
-                for t in v {
+                let id = v.first().map_or(0, Tag::id);
+                let same = || v.iter().filter(move |t| t.id() == id);
+                debug_assert!(same().count() == v.len(), "a ListTag holds one tag type");
+                self.u8(id);
+                self.i32(same().count() as i32);
+                for t in same() {
                     self.nbt_payload(t);
                 }
                 self
@@ -500,5 +563,49 @@ mod tests {
         let mut w = Writer::new();
         w.nbt_none();
         assert_eq!(Reader::new(&w.bytes).nbt(), Some(Value::Null));
+    }
+
+    /// `DataOutputStream.writeUTF("a\0é😀")`: NUL as C0 80, the emoji as
+    /// two 3-byte surrogates, 11 bytes.
+    #[test]
+    fn nbt_strings_are_modified_utf8() {
+        let want = [
+            0, 11, b'a', 0xC0, 0x80, 0xC3, 0xA9, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80,
+        ];
+        let mut w = Writer::new();
+        w.nbt_string("a\0é😀");
+        assert_eq!(w.bytes, want);
+        assert_eq!(Reader::new(&want).nbt_string().as_deref(), Some("a\0é😀"));
+        // Java's readUTF also takes a raw 0 byte; a bad continuation throws.
+        assert_eq!(Reader::new(&[0, 1, 0]).nbt_string().as_deref(), Some("\0"));
+        assert_eq!(Reader::new(&[0, 2, 0xC3, 0x41]).nbt_string(), None);
+        // Over 65535 bytes Java throws; this cuts at a whole character.
+        let mut w = Writer::new();
+        w.nbt_string(&"é".repeat(40_000));
+        assert_eq!(w.bytes.len(), 2 + 65534);
+        assert_eq!(&w.bytes[..2], &[0xFF, 0xFE]);
+    }
+
+    /// A NaN float tag reads as `Null`; the compound around it survives.
+    #[test]
+    fn non_finite_numbers_read_as_null() {
+        let mut w = Writer::new();
+        w.nbt(&Tag::compound([
+            ("f", Tag::from(f32::NAN)),
+            ("d", Tag::from(f64::INFINITY)),
+            ("n", Tag::from(3i64)),
+        ]));
+        let read = Reader::new(&w.bytes).nbt().unwrap();
+        assert_eq!(read, serde_json::json!({"f": null, "d": null, "n": 3}));
+    }
+
+    /// `ListTag.add` refuses a second type: a mixed list asserts in debug and
+    /// writes only the first type's tags in release.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "one tag type"))]
+    fn mixed_lists_keep_the_first_type() {
+        let mut w = Writer::new();
+        w.nbt(&Tag::List(vec![Tag::Int(1), Tag::from("x"), Tag::Int(2)]));
+        assert_eq!(Reader::new(&w.bytes).nbt(), Some(serde_json::json!([1, 2])));
     }
 }

@@ -29,6 +29,17 @@ fn as_long(v: Option<&Value>) -> i64 {
     }
 }
 
+/// `getAsInt` (and `getAsShort`/`getAsByte` truncating it): an integer
+/// tag wraps, a float tag is `Mth.floor`, saturating.
+fn as_int(v: Option<&Value>) -> i32 {
+    match v {
+        Some(Value::Number(n)) if n.as_i64().is_none() => {
+            super::mth::Mth::floor(n.as_f64().unwrap_or(0.0))
+        }
+        _ => as_long(v) as i32,
+    }
+}
+
 /// `CompoundTag`'s getters, on a compound's JSON.
 pub trait CompoundTag {
     fn tag(&self, key: &str) -> Option<&Value>;
@@ -39,7 +50,7 @@ pub trait CompoundTag {
     }
 
     fn get_int(&self, key: &str) -> i32 {
-        as_long(self.tag(key)) as i32
+        as_int(self.tag(key))
     }
 
     fn get_long(&self, key: &str) -> i64 {
@@ -47,11 +58,11 @@ pub trait CompoundTag {
     }
 
     fn get_short(&self, key: &str) -> i16 {
-        as_long(self.tag(key)) as i16
+        as_int(self.tag(key)) as i16
     }
 
     fn get_byte(&self, key: &str) -> i8 {
-        as_long(self.tag(key)) as i8
+        as_int(self.tag(key)) as i8
     }
 
     fn get_float(&self, key: &str) -> f32 {
@@ -62,9 +73,9 @@ pub trait CompoundTag {
         num(self.tag(key))
     }
 
-    /// `getBoolean`: a byte other than 0.
+    /// `getBoolean`: `getByte(key) != 0` (a float 0.5 is false).
     fn get_boolean(&self, key: &str) -> bool {
-        num(self.tag(key)) != 0.0
+        self.get_byte(key) != 0
     }
 
     fn get_string(&self, key: &str) -> &str {
@@ -87,10 +98,7 @@ pub trait CompoundTag {
     }
 
     fn get_int_array(&self, key: &str) -> Vec<i32> {
-        self.get_list(key)
-            .iter()
-            .map(|v| as_long(Some(v)) as i32)
-            .collect()
+        self.get_list(key).iter().map(|v| as_int(Some(v))).collect()
     }
 
     fn get_long_array(&self, key: &str) -> Vec<i64> {
@@ -136,7 +144,26 @@ pub trait ListTag {
     fn at(&self, i: usize) -> Option<&Value>;
 
     fn get_int(&self, i: usize) -> i32 {
-        as_long(self.at(i)) as i32
+        as_int(self.at(i))
+    }
+
+    fn get_short(&self, i: usize) -> i16 {
+        as_int(self.at(i)) as i16
+    }
+
+    /// `getList(i)`: empty unless that element is a list.
+    fn get_list(&self, i: usize) -> &[Value] {
+        self.at(i)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn get_int_array(&self, i: usize) -> Vec<i32> {
+        self.get_list(i).iter().map(|v| as_int(Some(v))).collect()
+    }
+
+    fn get_long_array(&self, i: usize) -> Vec<i64> {
+        self.get_list(i).iter().map(|v| as_long(Some(v))).collect()
     }
 
     fn get_float(&self, i: usize) -> f32 {
@@ -334,6 +361,25 @@ mod tests {
         let items = NBTHelper::read_item_list(n.get_list("Items"));
         assert_eq!(items[0], ItemStack::new("minecraft:stone", 2));
         assert_eq!(n.get_list("Source").get_int(5), 0);
+    }
+
+    #[test]
+    fn numeric_getters_follow_numeric_tag() {
+        // FloatTag(0.5).getAsByte() 0, so getBoolean is false; FloatTag(3e9)
+        // .getAsInt() is Mth.floor, Integer.MAX_VALUE; (byte)(MAX & 0xFF) -1.
+        let n = json!({"h": 0.5, "big": 3.0e9, "neg": -1.5, "l": 4_294_967_296i64,
+            "list": [[1, 2], 7]});
+        assert!(!n.get_boolean("h"));
+        assert_eq!(n.get_int("big"), i32::MAX);
+        assert_eq!(n.get_byte("big"), -1);
+        assert_eq!(n.get_int("neg"), -2);
+        // LongTag(2^32).getAsInt() wraps to 0.
+        assert_eq!(n.get_int("l"), 0);
+        let list = n.get_list("list");
+        assert_eq!(list.get_list(0).get_int(1), 2);
+        assert_eq!(list.get_int_array(0), vec![1, 2]);
+        assert!(list.get_list(1).is_empty());
+        assert_eq!(list.get_short(1), 7);
     }
 
     #[test]

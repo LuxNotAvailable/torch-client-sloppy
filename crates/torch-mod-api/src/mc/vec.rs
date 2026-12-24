@@ -5,7 +5,7 @@
 use std::ops::{Add, Mul, Neg, Sub};
 
 use super::direction::{Axis, Direction};
-use super::java::JavaRandom;
+use super::java::Lcg48;
 use super::mth::Mth;
 
 /// `net.minecraft.world.phys.Vec3`.
@@ -141,7 +141,7 @@ impl Vec3 {
         Vec3::new(self.x * x, self.y * y, self.z * z)
     }
 
-    pub fn offset_random(self, r: &mut JavaRandom, f: f32) -> Vec3 {
+    pub fn offset_random<const L: bool>(self, r: &mut Lcg48<L>, f: f32) -> Vec3 {
         let x = ((r.next_float() - 0.5) * f) as f64;
         let y = ((r.next_float() - 0.5) * f) as f64;
         let z = ((r.next_float() - 0.5) * f) as f64;
@@ -480,15 +480,17 @@ pub struct AABB {
 }
 
 impl AABB {
-    /// `new AABB(x1, y1, z1, x2, y2, z2)`: corners in any order.
+    /// `new AABB(x1, y1, z1, x2, y2, z2)`: corners in any order; a NaN
+    /// corner makes a NaN side (`Math.min`/`max`).
     pub fn new(x1: f64, y1: f64, z1: f64, x2: f64, y2: f64, z2: f64) -> AABB {
+        use super::java::JMath;
         AABB {
-            min_x: x1.min(x2),
-            min_y: y1.min(y2),
-            min_z: z1.min(z2),
-            max_x: x1.max(x2),
-            max_y: y1.max(y2),
-            max_z: z1.max(z2),
+            min_x: JMath::min_d(x1, x2),
+            min_y: JMath::min_d(y1, y2),
+            min_z: JMath::min_d(z1, z2),
+            max_x: JMath::max_d(x1, x2),
+            max_y: JMath::max_d(y1, y2),
+            max_z: JMath::max_d(z1, z2),
         }
     }
 
@@ -702,35 +704,136 @@ impl AABB {
     }
 
     pub fn distance_to_sqr(self, v: Vec3) -> f64 {
-        let dx = (self.min_x - v.x).max(v.x - self.max_x).max(0.0);
-        let dy = (self.min_y - v.y).max(v.y - self.max_y).max(0.0);
-        let dz = (self.min_z - v.z).max(v.z - self.max_z).max(0.0);
+        use super::java::JMath;
+        let dx = JMath::max_d(JMath::max_d(self.min_x - v.x, v.x - self.max_x), 0.0);
+        let dy = JMath::max_d(JMath::max_d(self.min_y - v.y, v.y - self.max_y), 0.0);
+        let dz = JMath::max_d(JMath::max_d(self.min_z - v.z, v.z - self.max_z), 0.0);
         dx * dx + dy * dy + dz * dz
     }
 
-    /// `clip(from, to)`: where a segment first enters the box.
+    /// `clip(from, to)`: where the segment crosses a face going in, at
+    /// `0 < t < 1`. A segment starting inside the box (or on its face)
+    /// doesn't hit, as in Java.
     pub fn clip(self, from: Vec3, to: Vec3) -> Option<Vec3> {
+        self.clip_face(from, to).map(|(p, _)| p)
+    }
+
+    /// `clip`, with the face hit: `BlockHitResult`'s point and direction
+    /// (`AABB.clip(boxes, from, to, pos)` on one box).
+    pub fn clip_face(self, from: Vec3, to: Vec3) -> Option<(Vec3, Direction)> {
         let d = to - from;
-        let (mut t0, mut t1) = (0.0f64, 1.0f64);
-        for (o, dv, lo, hi) in [
-            (from.x, d.x, self.min_x, self.max_x),
-            (from.y, d.y, self.min_y, self.max_y),
-            (from.z, d.z, self.min_z, self.max_z),
-        ] {
-            if dv.abs() < 1.0e-7 {
-                if o < lo || o > hi {
-                    return None;
-                }
-            } else {
-                let (a, b) = ((lo - o) / dv, (hi - o) / dv);
-                t0 = t0.max(a.min(b));
-                t1 = t1.min(a.max(b));
-                if t0 > t1 {
-                    return None;
-                }
+        let mut t = 1.0;
+        let mut hit = None;
+        // getDirection: per axis, the entry face only; clipPoint keeps the
+        // nearest. (dir, step, the other two steps, plane, the other two
+        // ranges, from on this axis and the other two.)
+        let b = self;
+        let mut clip = |step: f64,
+                        s1: f64,
+                        s2: f64,
+                        plane: f64,
+                        r1: (f64, f64),
+                        r2: (f64, f64),
+                        dir,
+                        o: f64,
+                        o1: f64,
+                        o2: f64| {
+            let k = (plane - o) / step;
+            let (p1, p2) = (o1 + k * s1, o2 + k * s2);
+            if 0.0 < k
+                && k < t
+                && r1.0 - 1.0e-7 < p1
+                && p1 < r1.1 + 1.0e-7
+                && r2.0 - 1.0e-7 < p2
+                && p2 < r2.1 + 1.0e-7
+            {
+                t = k;
+                hit = Some(dir);
             }
+        };
+        let (y, z, x) = ((b.min_y, b.max_y), (b.min_z, b.max_z), (b.min_x, b.max_x));
+        if d.x > 1.0e-7 {
+            clip(
+                d.x,
+                d.y,
+                d.z,
+                b.min_x,
+                y,
+                z,
+                Direction::West,
+                from.x,
+                from.y,
+                from.z,
+            );
+        } else if d.x < -1.0e-7 {
+            clip(
+                d.x,
+                d.y,
+                d.z,
+                b.max_x,
+                y,
+                z,
+                Direction::East,
+                from.x,
+                from.y,
+                from.z,
+            );
         }
-        Some(from + d * t0)
+        if d.y > 1.0e-7 {
+            clip(
+                d.y,
+                d.z,
+                d.x,
+                b.min_y,
+                z,
+                x,
+                Direction::Down,
+                from.y,
+                from.z,
+                from.x,
+            );
+        } else if d.y < -1.0e-7 {
+            clip(
+                d.y,
+                d.z,
+                d.x,
+                b.max_y,
+                z,
+                x,
+                Direction::Up,
+                from.y,
+                from.z,
+                from.x,
+            );
+        }
+        if d.z > 1.0e-7 {
+            clip(
+                d.z,
+                d.x,
+                d.y,
+                b.min_z,
+                x,
+                y,
+                Direction::North,
+                from.z,
+                from.x,
+                from.y,
+            );
+        } else if d.z < -1.0e-7 {
+            clip(
+                d.z,
+                d.x,
+                d.y,
+                b.max_z,
+                x,
+                y,
+                Direction::South,
+                from.z,
+                from.x,
+                from.y,
+            );
+        }
+        hit.map(|dir| (from.add_xyz(t * d.x, t * d.y, t * d.z), dir))
     }
 
     pub fn has_nan(self) -> bool {
@@ -764,5 +867,36 @@ mod tests {
         let hit = AABB::of_block(BlockPos::ZERO)
             .clip(Vec3::new(-1.0, 0.5, 0.5), Vec3::new(2.0, 0.5, 0.5));
         assert_eq!(hit, Some(Vec3::new(0.0, 0.5, 0.5)));
+    }
+
+    /// AABB.clip as 1.21.1's getDirection/clipPoint: strict `0 < t < 1`,
+    /// faces padded by 1e-7, entry faces only.
+    #[test]
+    fn clip_follows_get_direction() {
+        let unit = AABB::of_block(BlockPos::ZERO);
+        // Going +x enters the WEST face.
+        let h = unit.clip_face(Vec3::new(-1.0, 0.5, 0.5), Vec3::new(2.0, 0.5, 0.5));
+        assert_eq!(h, Some((Vec3::new(0.0, 0.5, 0.5), Direction::West)));
+        // Down from above: the UP face.
+        let h = unit.clip_face(Vec3::new(0.5, 3.0, 0.5), Vec3::new(0.5, -1.0, 0.5));
+        assert_eq!(h.map(|h| h.1), Some(Direction::Up));
+        // Starting inside: Optional.empty().
+        assert_eq!(
+            unit.clip(Vec3::new(0.5, 0.5, 0.5), Vec3::new(3.0, 0.5, 0.5)),
+            None
+        );
+        // Ending exactly on the face: t = 1 is not < 1, empty.
+        assert_eq!(
+            unit.clip(Vec3::new(-1.0, 0.5, 0.5), Vec3::new(0.0, 0.5, 0.5)),
+            None
+        );
+        // A graze 5e-8 outside the edge still hits (the 1e-7 pad).
+        let h = unit.clip(
+            Vec3::new(-1.0, 1.000_000_05, 0.5),
+            Vec3::new(1.0, 1.000_000_05, 0.5),
+        );
+        assert!(h.is_some());
+        // new AABB(NaN, ...) keeps the NaN (Math.min), unlike f64::min.
+        assert!(AABB::new(f64::NAN, 0.0, 0.0, 1.0, 1.0, 1.0).has_nan());
     }
 }
