@@ -331,6 +331,11 @@ fn sync_rigs(
     if live.item_materials.len() > 1024 {
         live.item_materials.clear();
     }
+    // Rigs that change shape (fill levels) add meshes forever otherwise;
+    // drawn parts hold their own handles.
+    if live.meshes.len() > 4096 {
+        live.meshes.clear();
+    }
 }
 
 /// Entities of a type a plugin draws (`Plugin::entity`): each rig asked for
@@ -425,11 +430,7 @@ fn sync_entity_rigs(
             data: super::entity_data(*id),
         };
         let rig = match super::entity(&entity_view) {
-            Some(Ok(rig)) => rig,
-            Some(Err(e)) => {
-                crate::log_warn!("modapi", "{name} #{id}: {e}");
-                torch_mod_api::Rig::default()
-            }
+            Some(rig) => rig.unwrap_or_default(),
             None => continue,
         };
         let root = commands

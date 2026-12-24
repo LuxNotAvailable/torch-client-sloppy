@@ -262,7 +262,27 @@ pub fn on_forget_chunk(chunk_x: i32, chunk_z: i32) {
     let mut store = STORE.lock();
     let inside = |pos: &[i32; 3]| pos[0] >> 4 == chunk_x && pos[2] >> 4 == chunk_z;
     store.entries.retain(|pos, _| !inside(pos));
+    let before = store.rigs.len();
     store.rigs.retain(|pos, _| !inside(pos));
+    // `tick` publishes only on change, and not at all once nothing's left.
+    if store.rigs.len() != before {
+        publish(&store);
+    }
+}
+
+fn publish(store: &Store) {
+    *PUBLISHED.write() = Arc::new(
+        store
+            .rigs
+            .iter()
+            .map(|(pos, placed)| (*pos, placed.clone()))
+            .collect(),
+    );
+}
+
+/// The first `max` bytes of `s` or fewer, cut at a char boundary.
+fn clip(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// The type a captured block entity has, for tests.
@@ -322,6 +342,14 @@ pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]
         let around = FACES.map(|[dx, dy, dz]| {
             state_at([pos[0] + dx, pos[1] + dy, pos[2] + dz]).map_or(u16::MAX, |s| s.id())
         });
+        // Its block was broken or replaced: the entity went with it.
+        if entry.state != Some(state.id())
+            && crate::blocks::modded::with_state(state.id(), |s| s.block_entity)
+                != Some(Some(entry.kind.as_str()))
+        {
+            gone.push(*pos);
+            continue;
+        }
         if entry.state != Some(state.id()) || entry.around != Some(around) {
             entry.state = Some(state.id());
             entry.around = Some(around);
@@ -365,11 +393,9 @@ pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]
             super::block_entity(&view, near(*pos))
         };
         let rig = match answer {
-            Some(Ok(rig)) => Some(rig),
-            Some(Err(e)) => {
-                crate::log_warn!("modapi", "{} at {pos:?}: {e}", entry.kind);
-                None
-            }
+            Some(Some(rig)) => Some(rig),
+            // Failed (logged): the last rig stays rather than vanishing.
+            Some(None) => continue,
             None => {
                 if store.unhandled.insert(entry.kind.clone()) {
                     crate::log_info!("modapi", "no plugin draws {}", entry.kind);
@@ -384,12 +410,12 @@ pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]
                 if *seen < 3 {
                     *seen += 1;
                     let nbt = entry.nbt.to_string();
-                    let nbt = &nbt[..nbt.len().min(240)];
+                    let nbt = clip(&nbt, 240);
                     let parts: Vec<String> = rig
                         .parts
                         .iter()
                         .map(|p| serde_json::to_string(p).unwrap_or_default())
-                        .map(|p| p[..p.len().min(200)].to_owned())
+                        .map(|p| clip(&p, 200).to_owned())
                         .collect();
                     crate::log_info!(
                         "modapi",
@@ -441,13 +467,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]
         changed = true;
     }
     if changed {
-        *PUBLISHED.write() = Arc::new(
-            store
-                .rigs
-                .iter()
-                .map(|(pos, placed)| (*pos, placed.clone()))
-                .collect(),
-        );
+        publish(store);
     }
 }
 
@@ -512,7 +532,17 @@ pub fn push_local(world: &azalea_world::World, entity: torch_mod_api::MovingEnti
 fn push_steps(m: &torch_mod_api::Motion) -> Vec<azalea_physics::PushStep> {
     use azalea_physics::PushStep;
     use torch_mod_api::Step;
-    let vec = |v: [f64; 3]| azalea_core::position::Vec3::new(v[0], v[1], v[2]);
+    // Plugin numbers go straight to physics: no NaN, no teleports.
+    let vec = |v: [f64; 3]| {
+        let v = v.map(|c| {
+            if c.is_finite() {
+                c.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            }
+        });
+        azalea_core::position::Vec3::new(v[0], v[1], v[2])
+    };
     let mut out: Vec<PushStep> = m
         .move_by
         .map(|v| PushStep::Move(vec(v)))
@@ -547,6 +577,12 @@ pub(crate) fn read_network_nbt(bytes: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_text_is_cut_at_a_char_boundary() {
+        assert_eq!(clip("aé", 2), "a");
+        assert_eq!(clip("abc", 10), "abc");
+    }
 
     #[test]
     fn a_flat_item_moving_keeps_its_parts() {

@@ -3,11 +3,26 @@
 //! Every call runs on a step budget (fuel); one that runs out or traps is
 //! abandoned.
 
-use wasmi::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmi::{
+    Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TypedFunc,
+};
 
-/// Steps one call may take: generous for building a rig, small enough that
-/// a stuck plugin costs a frame, not the game.
+/// Steps one call may take: generous for building a rig; a stuck plugin
+/// costs a few hundred ms per call until it's turned off (`MAX_FAILURES`).
 const FUEL: u64 = 50_000_000;
+
+/// The most memory a plugin may grow to.
+const MEMORY: usize = 128 << 20;
+
+/// Packets a plugin may have waiting for the network thread.
+const OUTBOX: usize = 1024;
+
+/// Vanilla's cap on a serverbound custom payload: past it the server kicks.
+const MAX_PAYLOAD: usize = 32767;
+
+/// Log lines one call may write; the rest are dropped.
+const LOG_LINES: u32 = 64;
 
 /// The blocks a call may ask about (`block_at`): a copy of the world
 /// around the block entity, by position, as state ids.
@@ -27,17 +42,34 @@ struct HostState {
     /// Packets `send` queued, oldest first, until the network thread takes
     /// them.
     outbox: Vec<(String, Vec<u8>)>,
+    /// Lines `log` wrote during the current call.
+    logged: u32,
+    limits: StoreLimits,
 }
 
 /// Whether a plugin from package `package` may send on `channel`: the
 /// package's namespace (`sophisticatedbackpacks` for
 /// `sophisticatedbackpacks-3.26.14`), or a channel it reads.
 fn may_send(package: &str, channels: &[String], channel: &str) -> bool {
-    let Some((ns, _)) = channel.split_once(':') else {
+    let Some((ns, path)) = channel.split_once(':') else {
         return false;
     };
+    // What a resource location allows: anything else fails the server's decode.
+    let valid = |s: &str, extra: &[u8]| {
+        !s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b"_-.".contains(&b)
+                    || extra.contains(&b)
+            })
+    };
     let own = package.split('-').next().unwrap_or(package);
-    ns != "minecraft" && ns != "neoforge" && (ns == own || channels.iter().any(|c| c == channel))
+    valid(ns, b"")
+        && valid(path, b"/")
+        && ns != "minecraft"
+        && ns != "neoforge"
+        && (ns == own || channels.iter().any(|c| c == channel))
 }
 
 pub(super) struct Runtime {
@@ -95,19 +127,30 @@ impl Runtime {
                 near: Near::new(),
                 channels: Vec::new(),
                 outbox: Vec::new(),
+                logged: 0,
+                limits: StoreLimitsBuilder::new()
+                    .memory_size(MEMORY)
+                    .table_elements(1 << 16)
+                    .instances(1)
+                    .build(),
             },
         );
+        store.limiter(|state| &mut state.limits);
         let mut linker = <Linker<HostState>>::new(&engine);
         linker
             .func_wrap(
                 "torch",
                 "log",
-                |caller: Caller<'_, HostState>, ptr: i32, len: i32| {
+                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
                     let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
                         return;
                     };
-                    if let Some(bytes) = mem_slice(&memory, &caller, ptr, len) {
+                    caller.data_mut().logged += 1;
+                    if caller.data().logged > LOG_LINES {
+                        return;
+                    }
+                    if let Some(bytes) = mem_slice(&memory, &caller, ptr, len.min(4096)) {
                         let name = &caller.data().name;
                         crate::log_info!("modapi", "{name}: {}", String::from_utf8_lossy(&bytes));
                     }
@@ -165,7 +208,14 @@ impl Runtime {
                     };
                     let channel = String::from_utf8_lossy(&channel).into_owned();
                     let state = caller.data_mut();
-                    if may_send(&state.name, &state.channels, &channel) {
+                    if data.len() > MAX_PAYLOAD || state.outbox.len() >= OUTBOX {
+                        crate::log_warn!(
+                            "modapi",
+                            "{}: dropped a {}-byte packet on {channel}",
+                            state.name,
+                            data.len()
+                        );
+                    } else if may_send(&state.name, &state.channels, &channel) {
                         state.outbox.push((channel, data));
                     } else {
                         crate::log_warn!("modapi", "{}: may not send on {channel}", state.name);
@@ -311,12 +361,17 @@ impl Runtime {
         call: impl FnOnce(&mut Store<HostState>) -> Result<R, wasmi::Error>,
     ) -> Result<R, String> {
         self.store.set_fuel(FUEL).map_err(|e| e.to_string())?;
+        self.store.data_mut().logged = 0;
         call(&mut self.store).map_err(|e| e.to_string())
     }
 
     /// The bytes of a `ptr << 32 | len` result, freed in the plugin.
     fn take_result(&mut self, packed: i64) -> Result<Vec<u8>, String> {
-        let (ptr, len) = ((packed >> 32) as i32, packed as i32);
+        let (ptr, len) = ((packed as u64 >> 32) as u32, packed as u32);
+        let (ptr, len) = (
+            i32::try_from(ptr).map_err(|_| "a result past its memory")?,
+            i32::try_from(len).map_err(|_| "a result past its memory")?,
+        );
         let bytes =
             mem_slice(&self.memory, &self.store, ptr, len).ok_or("a result past its memory")?;
         let free = self.free;
@@ -475,5 +530,10 @@ mod tests {
         assert!(!may_send("example", &[], "minecraft:brand"));
         assert!(!may_send("minecraft", &[], "minecraft:brand"));
         assert!(!may_send("example", &[], "no_namespace"));
+        // The server can't decode these: the player would be kicked.
+        assert!(!may_send("example", &[], "example:Open"));
+        assert!(!may_send("example", &[], "example:a b"));
+        assert!(!may_send("example", &[], "example:"));
+        assert!(may_send("example", &[], "example:menu/open_2"));
     }
 }

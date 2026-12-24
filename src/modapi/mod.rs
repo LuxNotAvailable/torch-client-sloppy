@@ -13,23 +13,70 @@ pub mod store;
 
 use std::collections::HashMap;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 pub use render::plugin;
 
 struct Loaded {
     name: String,
     runtime: runtime::Runtime,
-    /// Calls that failed, logged up to a few.
+    /// Its `plugin.wasm`, to start it afresh after a failed call.
+    wasm: Vec<u8>,
+    /// Calls that failed; at `MAX_FAILURES` the plugin is off.
     failures: u32,
 }
 
+/// Failed calls after which a plugin is off for the session: a stuck one
+/// burns its whole fuel on every call.
+const MAX_FAILURES: u32 = 5;
+
+impl Loaded {
+    /// Runs `call` unless the plugin is off; a failure is logged as `what`
+    /// and restarts the plugin, since a trap leaves its state broken (a
+    /// held `RefCell`, a half-done allocation).
+    fn run<T>(
+        &mut self,
+        what: impl FnOnce() -> String,
+        call: impl FnOnce(&mut runtime::Runtime) -> Result<T, String>,
+    ) -> Option<T> {
+        if self.failures >= MAX_FAILURES {
+            return None;
+        }
+        match call(&mut self.runtime) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.failures += 1;
+                crate::log_warn!("modapi", "{}: {}: {e}", self.name, what());
+                if self.failures == MAX_FAILURES {
+                    crate::log_warn!(
+                        "modapi",
+                        "{}: turned off after {MAX_FAILURES} failed calls",
+                        self.name
+                    );
+                } else {
+                    match runtime::Runtime::load(&self.name, &self.wasm) {
+                        Ok(fresh) => self.runtime = fresh,
+                        Err(e) => {
+                            crate::log_warn!("modapi", "{}: restart failed: {e}", self.name);
+                            self.failures = MAX_FAILURES;
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// The loaded plugins and what each registered. The routes are fixed at
+/// `load`; each plugin has its own lock, so lookups and other plugins don't
+/// wait behind a running one.
 #[derive(Default)]
 struct Plugins {
-    loaded: Vec<Loaded>,
+    loaded: Vec<Mutex<Loaded>>,
     /// Block entity type id to the plugin that draws it.
     block_entities: HashMap<String, usize>,
-    /// Types whose block model a plugin draws instead.
+    /// Types whose block model their plugin draws instead.
     replaces_block_model: std::collections::HashSet<String>,
     /// Sprites plugins draw that block models don't use.
     sprites: Vec<String>,
@@ -37,41 +84,53 @@ struct Plugins {
     tinted: HashMap<String, usize>,
     /// Entity type id to the plugin that draws it.
     entities: HashMap<String, usize>,
-    /// Mod packet channel to the plugin that reads it.
-    channels: HashMap<String, usize>,
+    /// Mod packet channel to the plugins that list it, in load order.
+    channels: HashMap<String, Vec<usize>>,
     /// Menu type id to the plugin that draws its screen.
     screens: HashMap<String, usize>,
     /// Item id to the plugin that tints it.
     tinted_items: HashMap<String, usize>,
-    /// Item tints asked so far.
-    item_tints: HashMap<String, Vec<u32>>,
     /// Fluid id to the plugin that gives its look.
     fluids: HashMap<String, usize>,
-    /// Block entity types simulated on the client every tick.
+    /// Block entity types their plugin simulates every client tick.
     ticking: std::collections::HashSet<String>,
     /// Block entity type to the plugin that moves entities on it.
     movers: HashMap<String, usize>,
     /// Key binding name to the plugin that bound it, in load order.
     keys: Vec<(torch_mod_api::KeyBinding, usize)>,
+    /// Item tints asked so far.
+    item_tints: Mutex<HashMap<String, Vec<u32>>>,
     /// Tints asked so far, by modded table generation and state id.
-    tints: HashMap<(u32, u16), torch_mod_api::Tint>,
+    tints: Mutex<HashMap<(u32, u16), torch_mod_api::Tint>>,
+}
+
+impl Plugins {
+    /// Runs `call` on plugin `index` (see `Loaded::run`).
+    fn run<T>(
+        &self,
+        index: usize,
+        what: impl FnOnce() -> String,
+        call: impl FnOnce(&mut runtime::Runtime) -> Result<T, String>,
+    ) -> Option<T> {
+        self.loaded.get(index)?.lock().run(what, call)
+    }
 }
 
 /// Whether a plugin draws `block_entity`'s block in place of its model.
 pub fn replaces_block_model(block_entity: &str) -> bool {
-    PLUGINS.lock().replaces_block_model.contains(block_entity)
+    PLUGINS.read().replaces_block_model.contains(block_entity)
 }
 
 /// Sprites plugins declared, for the block atlas.
 pub fn declared_sprites() -> Vec<String> {
-    PLUGINS.lock().sprites.clone()
+    PLUGINS.read().sprites.clone()
 }
 
-static PLUGINS: std::sync::LazyLock<Mutex<Plugins>> = std::sync::LazyLock::new(Default::default);
+static PLUGINS: std::sync::LazyLock<RwLock<Plugins>> = std::sync::LazyLock::new(Default::default);
 
 /// Loads packages' plugins, as `(package, plugin.wasm)`. A plugin that
-/// doesn't load is logged and left out; the first to register a block
-/// entity type draws it.
+/// doesn't load is logged and left out; the first to register a type,
+/// block, item, fluid, menu or key owns it.
 pub fn load(plugins: Vec<(String, Vec<u8>)>) {
     let mut out = Plugins::default();
     for (name, wasm) in plugins {
@@ -82,8 +141,23 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                 for kind in &registration.block_entities {
                     out.block_entities.entry(kind.clone()).or_insert(index);
                 }
-                out.replaces_block_model
-                    .extend(registration.replaces_block_model.iter().cloned());
+                // Only for types this plugin owns: another's would call
+                // hooks the owner may not have.
+                let owns = |kind: &String| out.block_entities.get(kind) == Some(&index);
+                let replaces: Vec<String> = registration
+                    .replaces_block_model
+                    .iter()
+                    .filter(|k| owns(k))
+                    .cloned()
+                    .collect();
+                let ticking: Vec<String> = registration
+                    .ticking
+                    .iter()
+                    .filter(|k| owns(k))
+                    .cloned()
+                    .collect();
+                out.replaces_block_model.extend(replaces);
+                out.ticking.extend(ticking);
                 out.sprites.extend(registration.sprites.iter().cloned());
                 for block in &registration.tinted_blocks {
                     out.tinted.entry(block.clone()).or_insert(index);
@@ -92,7 +166,10 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                     out.entities.entry(kind.clone()).or_insert(index);
                 }
                 for channel in &registration.channels {
-                    out.channels.entry(channel.clone()).or_insert(index);
+                    let readers = out.channels.entry(channel.clone()).or_default();
+                    if !readers.contains(&index) {
+                        readers.push(index);
+                    }
                 }
                 for menu in &registration.screens {
                     out.screens.entry(menu.clone()).or_insert(index);
@@ -103,7 +180,6 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                 for fluid in &registration.fluids {
                     out.fluids.entry(fluid.clone()).or_insert(index);
                 }
-                out.ticking.extend(registration.ticking.iter().cloned());
                 for kind in &registration.moves_entities {
                     out.movers.entry(kind.clone()).or_insert(index);
                 }
@@ -117,44 +193,35 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                     "{name}: plugin loaded, draws {} block entity type(s)",
                     runtime.registration.block_entities.len()
                 );
-                out.loaded.push(Loaded {
+                out.loaded.push(Mutex::new(Loaded {
                     name,
                     runtime,
+                    wasm,
                     failures: 0,
-                });
+                }));
             }
             Err(e) => crate::log_warn!("modapi", "{name}: plugin not loaded: {e}"),
         }
     }
-    *PLUGINS.lock() = out;
+    *PLUGINS.write() = out;
 }
 
 /// Input on a plugin's screen: what the plugin does about it.
 fn screen_input(event: &torch_mod_api::ScreenEvent) -> torch_mod_api::ScreenAnswer {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let Some(&index) = plugins.screens.get(&event.screen.menu) else {
         return Default::default();
     };
-    let (Ok(input), Some(loaded)) = (serde_json::to_vec(event), plugins.loaded.get_mut(index))
-    else {
+    let Ok(input) = serde_json::to_vec(event) else {
         return Default::default();
     };
-    match loaded.runtime.screen_input(&input) {
-        Ok(answer) => answer,
-        Err(e) => {
-            loaded.failures += 1;
-            if loaded.failures <= 3 {
-                crate::log_warn!(
-                    "modapi",
-                    "{}: {:?} on {}: {e}",
-                    loaded.name,
-                    event.input,
-                    event.screen.menu
-                );
-            }
-            Default::default()
-        }
-    }
+    plugins
+        .run(
+            index,
+            || format!("{:?} on {}", event.input, event.screen.menu),
+            |r| r.screen_input(&input),
+        )
+        .unwrap_or_default()
 }
 
 /// The local player as plugins see it (`host::player`), JSON, refreshed
@@ -172,12 +239,12 @@ pub(super) fn player_json() -> Option<String> {
 
 /// The keys plugins bind, in load order.
 pub fn keys() -> Vec<torch_mod_api::KeyBinding> {
-    PLUGINS.lock().keys.iter().map(|(k, _)| k.clone()).collect()
+    PLUGINS.read().keys.iter().map(|(k, _)| k.clone()).collect()
 }
 
 /// A plugin's key pressed: to the plugin that bound it.
 pub fn key(view: &torch_mod_api::KeyView) {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let Some(index) = plugins
         .keys
         .iter()
@@ -189,57 +256,48 @@ pub fn key(view: &torch_mod_api::KeyView) {
     let Ok(input) = serde_json::to_vec(view) else {
         return;
     };
-    let Some(loaded) = plugins.loaded.get_mut(index) else {
-        return;
-    };
-    if let Err(e) = loaded.runtime.key(&input) {
-        loaded.failures += 1;
-        if loaded.failures <= 3 {
-            crate::log_warn!("modapi", "{}: key {}: {e}", loaded.name, view.name);
-        }
-    }
+    plugins.run(index, || format!("key {}", view.name), |r| r.key(&input));
 }
 
 /// What plugins sent (`host::send_to_server`) since the last call, for the
 /// network thread: each plugin's in order.
 pub fn take_outgoing() -> Vec<(String, Vec<u8>)> {
     PLUGINS
-        .lock()
+        .read()
         .loaded
-        .iter_mut()
-        .flat_map(|l| l.runtime.take_sent())
+        .iter()
+        .flat_map(|l| l.lock().runtime.take_sent())
         .collect()
 }
 
 /// Entity rigs a payload asked to redraw, taken by `render` each frame.
 static REDRAW_ENTITIES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// A mod packet from the server: to the plugin reading its channel, if
-/// one does; the rigs it names are asked for again.
+/// A mod packet from the server: to every plugin listing its channel, in
+/// load order; the rigs they name are asked for again.
 pub fn on_payload(channel: &str, data: &[u8]) {
-    let redraw = {
-        let mut plugins = PLUGINS.lock();
-        let Some(&index) = plugins.channels.get(channel) else {
+    let answers: Vec<torch_mod_api::Redraw> = {
+        let plugins = PLUGINS.read();
+        let Some(readers) = plugins.channels.get(channel) else {
             return;
         };
-        let Some(loaded) = plugins.loaded.get_mut(index) else {
-            return;
-        };
-        match loaded.runtime.payload(channel, data) {
-            Ok(redraw) => redraw,
-            Err(e) => {
-                loaded.failures += 1;
-                if loaded.failures <= 3 {
-                    crate::log_warn!("modapi", "{}: payload on {channel}: {e}", loaded.name);
-                }
-                return;
-            }
-        }
+        readers
+            .iter()
+            .filter_map(|&index| {
+                plugins.run(
+                    index,
+                    || format!("payload on {channel}"),
+                    |r| r.payload(channel, data),
+                )
+            })
+            .collect()
     };
-    store::redraw(&redraw.block_entities);
-    REDRAW_ENTITIES.lock().extend(redraw.entities);
-    if redraw.screen {
-        screens::refresh();
+    for redraw in answers {
+        store::redraw(&redraw.block_entities);
+        REDRAW_ENTITIES.lock().extend(redraw.entities);
+        if redraw.screen {
+            screens::refresh();
+        }
     }
 }
 
@@ -289,68 +347,60 @@ pub(crate) fn take_entity_redraws() -> Vec<i32> {
 
 /// Whether a plugin draws entities of type `kind` (`mymod:biplane`).
 pub fn draws_entity(kind: &str) -> bool {
-    PLUGINS.lock().entities.contains_key(kind)
+    PLUGINS.read().entities.contains_key(kind)
 }
 
-/// The rig for an entity, from the plugin that registered its type; `None`
-/// when none did.
-fn entity(view: &torch_mod_api::EntityView) -> Option<Result<torch_mod_api::Rig, String>> {
-    let mut plugins = PLUGINS.lock();
+/// What a drawing hook answers: `None` when no plugin registered the type,
+/// `Some(None)` when its plugin failed (logged) or is off.
+type Drawn = Option<Option<torch_mod_api::Rig>>;
+
+/// The rig for an entity, from the plugin that registered its type.
+fn entity(view: &torch_mod_api::EntityView) -> Drawn {
+    let plugins = PLUGINS.read();
     let index = *plugins.entities.get(&view.kind)?;
-    let input = match serde_json::to_vec(view) {
-        Ok(bytes) => bytes,
-        Err(e) => return Some(Err(e.to_string())),
-    };
-    let loaded = plugins.loaded.get_mut(index)?;
-    Some(
-        loaded
-            .runtime
-            .entity(&input)
-            .map_err(|e| format!("{}: {e}", loaded.name)),
-    )
+    let input = serde_json::to_vec(view).ok();
+    Some(plugins.run(
+        index,
+        || format!("{} #{}", view.kind, view.id),
+        |r| r.entity(&input.ok_or("its view")?),
+    ))
 }
 
 /// A modded menu's screen, from the plugin that registered its menu type;
 /// `None` when none did or it left it to the client.
 fn screen(view: &torch_mod_api::ScreenView) -> Option<torch_mod_api::Screen> {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let index = *plugins.screens.get(&view.menu)?;
     let input = serde_json::to_vec(view).ok()?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    match loaded.runtime.screen(&input) {
-        Ok(screen) => screen,
-        Err(e) => {
-            loaded.failures += 1;
-            if loaded.failures <= 3 {
-                crate::log_warn!("modapi", "{}: screen of {}: {e}", loaded.name, view.menu);
-            }
-            None
-        }
-    }
+    plugins
+        .run(
+            index,
+            || format!("screen of {}", view.menu),
+            |r| r.screen(&input),
+        )
+        .flatten()
 }
 
 /// A fluid's look from the plugin that registered it (`Plugin::fluid`);
 /// `None` when none did or it left it to the client. Callers keep it.
 pub fn fluid(fluid: &str) -> Option<torch_mod_api::FluidLook> {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let index = *plugins.fluids.get(fluid)?;
     let view = torch_mod_api::FluidView {
         fluid: fluid.to_owned(),
     };
     let input = serde_json::to_vec(&view).ok()?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    loaded.runtime.fluid(&input).unwrap_or_else(|e| {
-        crate::log_warn!("modapi", "{}: look of {fluid}: {e}", loaded.name);
-        None
-    })
+    plugins
+        .run(index, || format!("look of {fluid}"), |r| r.fluid(&input))
+        .flatten()
 }
 
 /// The colours a plugin gives an item's tint indices (`Plugin::item_tints`),
 /// or `None` when no plugin tints it. Asked once per item and kept.
 pub fn item_tints(item: &str) -> Option<Vec<u32>> {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let index = *plugins.tinted_items.get(item)?;
-    if let Some(tints) = plugins.item_tints.get(item) {
+    if let Some(tints) = plugins.item_tints.lock().get(item) {
         return Some(tints.clone());
     }
     let view = torch_mod_api::ItemView {
@@ -358,22 +408,27 @@ pub fn item_tints(item: &str) -> Option<Vec<u32>> {
         count: 1,
     };
     let input = serde_json::to_vec(&view).ok()?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    let tints = loaded.runtime.item_tints(&input).unwrap_or_else(|e| {
-        crate::log_warn!("modapi", "{}: tints of {item}: {e}", loaded.name);
-        Vec::new()
-    });
-    plugins.item_tints.insert(item.to_owned(), tints.clone());
+    let tints = plugins
+        .run(
+            index,
+            || format!("tints of {item}"),
+            |r| r.item_tints(&input),
+        )
+        .unwrap_or_default();
+    plugins
+        .item_tints
+        .lock()
+        .insert(item.to_owned(), tints.clone());
     Some(tints)
 }
 
 /// The tint a plugin gives a modded block state (`Plugin::block_tint`), or
 /// `None` when no plugin tints its block. Asked once per state and kept.
 pub fn block_tint(state: u16, block: &str, props: &[(&str, &str)]) -> Option<torch_mod_api::Tint> {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let index = *plugins.tinted.get(block)?;
     let key = (crate::blocks::modded::generation(), state);
-    if let Some(tint) = plugins.tints.get(&key) {
+    if let Some(tint) = plugins.tints.lock().get(&key) {
         return Some(*tint);
     }
     let view = torch_mod_api::BlockStateView {
@@ -384,97 +439,65 @@ pub fn block_tint(state: u16, block: &str, props: &[(&str, &str)]) -> Option<tor
             .collect(),
     };
     let input = serde_json::to_vec(&view).ok()?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    let tint = match loaded.runtime.block_tint(&input) {
-        Ok(tint) => tint,
-        Err(e) => {
-            crate::log_warn!("modapi", "{}: tint of {block}: {e}", loaded.name);
-            torch_mod_api::Tint::None
-        }
-    };
-    plugins.tints.insert(key, tint);
+    let tint = plugins
+        .run(
+            index,
+            || format!("tint of {block}"),
+            |r| r.block_tint(&input),
+        )
+        .unwrap_or(torch_mod_api::Tint::None);
+    let mut tints = plugins.tints.lock();
+    // Older generations' tints are never asked again.
+    tints.retain(|(generation, _), _| *generation == key.0);
+    tints.insert(key, tint);
     Some(tint)
 }
 
 /// Whether a plugin simulates `kind` block entities every client tick.
 pub fn ticks(kind: &str) -> bool {
-    PLUGINS.lock().ticking.contains(kind)
+    PLUGINS.read().ticking.contains(kind)
 }
 
 /// Whether a plugin moves entities standing on `kind` block entities.
 pub fn moves_entities(kind: &str) -> bool {
-    PLUGINS.lock().movers.contains_key(kind)
+    PLUGINS.read().movers.contains_key(kind)
 }
 
 /// One client tick of a block entity (`Plugin::tick`): its rig after it.
-fn tick_block_entity(
-    view: &torch_mod_api::BlockEntityView,
-    near: runtime::Near,
-) -> Option<Result<torch_mod_api::Rig, String>> {
-    let mut plugins = PLUGINS.lock();
+fn tick_block_entity(view: &torch_mod_api::BlockEntityView, near: runtime::Near) -> Drawn {
+    let plugins = PLUGINS.read();
     let index = *plugins.block_entities.get(&view.kind)?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    let input = match serde_json::to_vec(view) {
-        Ok(bytes) => bytes,
-        Err(e) => return Some(Err(e.to_string())),
-    };
-    match loaded.runtime.tick(&input, near) {
-        Ok(rig) => Some(Ok(rig)),
-        Err(e) => {
-            loaded.failures += 1;
-            (loaded.failures <= 3).then(|| Err(format!("{}: {e}", loaded.name)))
-        }
-    }
+    let input = serde_json::to_vec(view).ok();
+    Some(plugins.run(
+        index,
+        || format!("tick of {} at {:?}", view.kind, view.pos),
+        |r| r.tick(&input.ok_or("its view")?, near),
+    ))
 }
 
 /// What a block entity does to the local player standing on it this tick
 /// (`Plugin::entity_motion`); `None` when no plugin moves entities on it.
 pub fn entity_motion(view: &torch_mod_api::EntityMotionView) -> Option<torch_mod_api::Motion> {
-    let mut plugins = PLUGINS.lock();
+    let plugins = PLUGINS.read();
     let index = *plugins.movers.get(&view.block_entity.kind)?;
     let input = serde_json::to_vec(view).ok()?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    match loaded.runtime.entity_motion(&input) {
-        Ok(motion) => Some(motion),
-        Err(e) => {
-            loaded.failures += 1;
-            if loaded.failures <= 3 {
-                crate::log_warn!(
-                    "modapi",
-                    "{}: motion on {}: {e}",
-                    loaded.name,
-                    view.block_entity.kind
-                );
-            }
-            None
-        }
-    }
+    plugins.run(
+        index,
+        || format!("motion on {}", view.block_entity.kind),
+        |r| r.entity_motion(&input),
+    )
 }
 
-/// The rig for a block entity, from the plugin that registered its type;
-/// `None` when none did.
-fn block_entity(
-    view: &torch_mod_api::BlockEntityView,
-    near: runtime::Near,
-) -> Option<Result<torch_mod_api::Rig, String>> {
-    let mut plugins = PLUGINS.lock();
+/// The rig for a block entity, from the plugin that registered its type.
+fn block_entity(view: &torch_mod_api::BlockEntityView, near: runtime::Near) -> Drawn {
+    let plugins = PLUGINS.read();
     let index = *plugins.block_entities.get(&view.kind)?;
-    let loaded = plugins.loaded.get_mut(index)?;
-    let input = match serde_json::to_vec(view) {
-        Ok(bytes) => bytes,
-        Err(e) => return Some(Err(e.to_string())),
-    };
-    match loaded.runtime.block_entity(&input, near) {
-        Ok(rig) => Some(Ok(rig)),
-        Err(e) => {
-            loaded.failures += 1;
-            if loaded.failures > 3 {
-                // Logged enough: the rest draw nothing, quietly.
-                return Some(Ok(torch_mod_api::Rig::default()));
-            }
-            Some(Err(format!("{}: {e}", loaded.name)))
-        }
-    }
+    let input = serde_json::to_vec(view).ok();
+    Some(plugins.run(
+        index,
+        || format!("{} at {:?}", view.kind, view.pos),
+        |r| r.block_entity(&input.ok_or("its view")?, near),
+    ))
 }
 
 #[cfg(test)]
@@ -483,6 +506,24 @@ mod tests {
 
     /// The template port (`ports/example`), built for wasm32.
     const EXAMPLE: &[u8] = include_bytes!("testdata/example.wasm");
+
+    #[test]
+    fn a_failing_plugin_restarts_then_is_turned_off() {
+        let mut loaded = Loaded {
+            name: "example".into(),
+            runtime: runtime::Runtime::load("example", EXAMPLE).unwrap(),
+            wasm: EXAMPLE.to_vec(),
+            failures: 0,
+        };
+        let fail = |_: &mut runtime::Runtime| Err::<(), _>("trap".to_owned());
+        loaded.run(|| "a call".into(), fail);
+        // Restarted: it still answers.
+        assert_eq!(loaded.run(|| "a call".into(), |_| Ok(1)), Some(1));
+        for _ in 1..MAX_FAILURES {
+            loaded.run(|| "a call".into(), fail);
+        }
+        assert_eq!(loaded.run(|| "a call".into(), |_| Ok(1)), None);
+    }
 
     #[test]
     fn the_example_plugin_binds_a_key_and_sends_on_its_own_channel_only() {

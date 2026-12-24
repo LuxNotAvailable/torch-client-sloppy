@@ -110,8 +110,9 @@ moves them.
 `torch_mod_api::buf::Reader` reads them as Java's `FriendlyByteBuf` does
 (VarInts, strings, block positions, UUIDs, network NBT as JSON). A plugin
 keeps what a packet says in its own state (the plugin value lives for the
-session) and reads it when the client asks for the rigs the `Redraw`
-names. Payloads reach the plugin in arrival order, on the network thread.
+session, until a failed call restarts it) and reads it when the client asks
+for the rigs the `Redraw` names. Payloads reach every plugin listing the
+channel, in load order, then arrival order, on the network thread.
 
 `entity` gets an `EntityView` (`{"type": ..., "id": ..., "width": ...,
 "height": ..., "time": ..., "data": {...}}`; the size is the type's own). Its parts are in
@@ -219,7 +220,9 @@ sends with `PacketDistributor.sendToServer` a plugin sends with
 A plugin may send on its own namespace's channels and on its `channels`;
 a library mod's channel (`sophisticatedcore:transfer_items` from the
 backpacks plugin) goes in `channels`. Packets go out on the next client
-tick, in order.
+tick, in order. A channel must be a valid resource location (lowercase), a
+body at most 32767 bytes, and at most 1024 packets wait at once; others are
+dropped and logged, since the server would kick the player.
 
 Planned for later versions: HUD elements, item renderers.
 
@@ -330,7 +333,7 @@ a port renames calls instead of rewriting them:
 | Module | Java |
 |---|---|
 | `mc::mth` | `Mth` (`Mth::lerp`, `Mth::sin`, `Mth::wrap_degrees`, ...) |
-| `mc::java` | `Math.round`/`signum`/`floorMod` where Rust differs (`JMath`), `java.util.Random` and `RandomSource.create(seed)` (`JavaRandom`), `String.hashCode` |
+| `mc::java` | `Math.round`/`signum`/`floorMod` where Rust differs (`JMath`), `Math.min`/`max` on floats, `java.util.Random` (`JavaRandom`), `RandomSource.create(seed)` and `forkPositional` (`RandomSource`), `String.hashCode` |
 | `mc::direction` | `Direction`, `Direction.Axis`/`AxisDirection`/`Plane`, `Rotation`, `Mirror` |
 | `mc::vec` | `Vec3`, `BlockPos`, `AABB` |
 | `mc::pose` | `PoseStack`, JOML's `Quaternionf`, `com.mojang.math.Axis` (`MathAxis`), Flywheel's `TransformStack`, Catnip's `SuperByteBuffer`/`CachedBuffers`; ends in a `Part` |
@@ -391,9 +394,15 @@ The SDK writes all of these; a port only implements the `Plugin` trait.
 
 ### Limits
 
-- A call that runs past its fuel (a step budget) or traps is abandoned:
-  the block entity draws nothing, and the client logs it once.
-- A plugin can't reach the file system, the network or other plugins.
+- A call that runs past its fuel (a step budget) or traps is abandoned and
+  logged, and the plugin restarts (`torch_init` again, its state lost): a
+  trap leaves the guest's state broken. A block entity keeps its last rig.
+  After 5 failed calls the plugin is off for the session.
+- Memory is capped at 128 MiB; `log` keeps 64 lines a call.
+- `ticking` and `replaces_block_model` only count for types the plugin owns
+  (the first to list a type in `block_entities`).
+- A plugin can't reach the file system or the network. Other plugins it
+  reaches only through shared channels: each listing one reads its payloads.
 
 ## Where the data comes from
 
