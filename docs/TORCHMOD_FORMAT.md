@@ -16,17 +16,21 @@ A zip archive, `<modid>-<version>.torchmod`:
 | Path | Holds |
 |---|---|
 | `torchmod.json` | the manifest (below) |
-| `assets/<namespace>/blockstates/`, `models/`, `items/`, `textures/`, `lang/` | the mod's own assets, from its jar |
+| `assets/<namespace>/blockstates/`, `models/`, `items/`, `textures/`, `lang/`, `sounds/` | the mod's own assets, from its jar |
+| `assets/<namespace>/sounds.json` | its sound events |
 | `assets/<namespace>/items/<item>.json` (written) | for each item a 1.21.1 jar gives only `models/item/<item>.json`: a 1.21.4 item definition pointing at that model |
 | `blocks.json` | the mod's blocks: properties, states, shapes, behaviour |
 | `entities.json` | the mod's entity types and sizes |
-| `items.json` | the mod's items: stack size, damage, block |
+| `items.json` | the mod's items (below) |
 | `connected.json` | Create-style connected textures whose sheets the mod ships |
 | `plugin.wasm` | ported client code against the mod API (`MOD_API.md`), built by `torch-convert --ports` |
 | `PORTED.md` | what was ported, skipped and why (with `plugin.wasm`) |
 
 Only the namespaces the manifest lists may appear under `assets/`, and
-never `minecraft`: a mod package can't restyle vanilla.
+never `minecraft`: a mod package can't restyle vanilla. A namespace that
+is only an asset folder (a bundled library's textures) carries assets but
+no blocks, items or entities: those go to the package whose mod id owns
+the namespace. At most 65535 entries: the client reads no zip64.
 
 Models are plain block models: `torch-convert` rewrites those that need a
 NeoForge loader. A `neoforge:composite` model becomes one with every
@@ -67,12 +71,19 @@ cull against nothing.
 - `mods`: every mod in the jar, its own and nested (jar-in-jar) ones.
 - `source.sha256`: the jar it came from, so a package can be matched to a
   mod download.
-- `game`: the version the mod was run on. Its blocks' state order is that
-  version's.
+- `game`: the NeoForge the dump ran on, and the Minecraft version it is
+  for (derived from it). Its blocks' state order is that version's; the
+  client warns when the server's version differs.
 - `dependencies`: mod ids that had to load for the dump. They need their
   own packages only if they add blocks.
-- `api`: the mod API version `plugin.wasm` targets (`MOD_API.md`); `0`
-  means no plugin.
+- `mods[].version`: the version the running mod reported, else its toml's.
+- `api`: the mod API version `plugin.wasm` was built for (`MOD_API.md`);
+  `0` means no plugin. Informational: the client loads a plugin only when
+  its `torch_api` export equals its own `API_VERSION`.
+
+A newer package of the same mod id replaces the old one: `torch-convert`
+deletes others in its output folder, and the converter app in the client's
+mods folder.
 
 ## `blocks.json`
 
@@ -96,6 +107,16 @@ game version has as that vanilla block; it carries no assets for them.
   `random_ticks`, `offset`, `fluid`.
 - `shapes`: box lists, `[x0, y0, z0, x1, y1, z1]` in block units. Index 0
   is empty, 1 the full cube.
+
+## `items.json`
+
+The dump's items in the mod's namespaces, each with `name` and what the
+client reads: `max_stack` (1..=99, default 64), `max_damage`,
+`use_animation` (`eat`, `drink`, `block`, `bow`, `spear`, `crossbow`,
+`spyglass`, `toot_horn`, `brush`), `use_ticks`, `food`
+(`{"can_always_eat": bool}`). `block` and `tints` (spawn egg colours,
+turned into item definitions) are for `torch-convert`; the client ignores
+them.
 
 ## `connected.json`
 
