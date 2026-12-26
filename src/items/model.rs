@@ -99,6 +99,79 @@ pub struct ElemRot {
     pub rescale: bool,
 }
 
+/// NeoForge's `ExtraFaceData` (`neoforge_data`): the least light a face is
+/// drawn at, its own colour, and whether it takes ambient occlusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceData {
+    /// ARGB, multiplied in.
+    // shortcut: alpha is unused (terrain keeps shade there); needed once a mod fades a face by it
+    pub color: u32,
+    pub block_light: u8,
+    pub sky_light: u8,
+    pub ambient_occlusion: bool,
+}
+
+impl Default for FaceData {
+    fn default() -> Self {
+        Self {
+            color: u32::MAX,
+            block_light: 0,
+            sky_light: 0,
+            ambient_occlusion: true,
+        }
+    }
+}
+
+impl FaceData {
+    /// `node`'s `neoforge_data`; `parent` whole when it has none
+    /// (`ExtraFaceData.read`).
+    fn of(node: &Json, parent: FaceData) -> FaceData {
+        node.get("neoforge_data").map_or(parent, FaceData::parse)
+    }
+
+    fn parse(data: &Json) -> FaceData {
+        let light = |key| {
+            data.get(key)
+                .and_then(Json::as_i32)
+                .map_or(0, |l| l.clamp(0, 15) as u8)
+        };
+        let color = match data.get("color") {
+            // A Java int: negative with alpha set.
+            Some(Json::Num(n)) => *n as i64 as u32,
+            Some(Json::Str(hex)) => {
+                u32::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap_or(u32::MAX)
+            }
+            _ => u32::MAX,
+        };
+        FaceData {
+            color,
+            block_light: light("block_light"),
+            sky_light: light("sky_light"),
+            ambient_occlusion: data
+                .get("ambient_occlusion")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+        }
+    }
+
+    /// `rgb` (sRGB) times the face's colour.
+    pub fn tinted(self, rgb: [f32; 3]) -> [f32; 3] {
+        let own = crate::util::block_model::rgb_ratio(self.color);
+        std::array::from_fn(|i| rgb[i] * own[i])
+    }
+
+    /// `normal` carrying the face's light in its length, for entity and item
+    /// meshes: `GLOW_LENGTH` + block + 16 x sky. Shaders normalize normals
+    /// anyway; `entity.slang` reads the light back (`glow_levels`).
+    pub fn lit_normal(self, normal: [f32; 3]) -> [f32; 3] {
+        const GLOW_LENGTH: f32 = 1024.0;
+        match self.block_light | (self.sky_light << 4) {
+            0 => normal,
+            light => normal.map(|c| c * (GLOW_LENGTH + f32::from(light))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FaceDef {
     pub dir: usize,
@@ -107,6 +180,7 @@ pub struct FaceDef {
     pub quadrant: u8,
     pub tint: i32,
     pub cull: Option<usize>,
+    pub data: FaceData,
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +331,8 @@ pub struct Resolved {
     pub ambient_occlusion: bool,
     /// NeoForge's `render_type` is `translucent` (a mod's glass, ice).
     pub translucent: bool,
+    /// `item_layers`' `neoforge_data.layers`, by layer.
+    pub layer_data: [FaceData; 5],
 }
 
 impl Default for Resolved {
@@ -270,6 +346,7 @@ impl Default for Resolved {
             generated: false,
             ambient_occlusion: true,
             translucent: false,
+            layer_data: Default::default(),
         }
     }
 }
@@ -359,6 +436,9 @@ fn locate(root: &Path, relative: &str) -> PathBuf {
     }
     root.join(relative.replace("minecraft:", ""))
 }
+
+/// `torch-convert`'s name for a mod fluid's bucket layer.
+const BUCKET_FLUID: &str = "torch:bucket_fluid/";
 
 pub struct Tex {
     pub w: u32,
@@ -465,7 +545,43 @@ impl Assets {
         Some(sheet)
     }
 
+    /// A mod fluid's layer of NeoForge's bucket (`BUCKET_FLUID` + `ns/path`):
+    /// its still sprite, tinted, where vanilla's water bucket differs from the
+    /// empty one. NeoForge's own mask textures don't ship with the client.
+    fn bucket_fluid(&self, fluid: &str) -> Option<Tex> {
+        let look = crate::blocks::modded_fluids::look(&fluid.replacen('/', ":", 1))?;
+        let still = self.texture(strip_namespace(&look.still))?;
+        self.bucket_mask(&still, look.tint)
+    }
+
+    fn bucket_mask(&self, still: &Tex, tint: u32) -> Option<Tex> {
+        let full = self.texture("item/water_bucket")?;
+        let empty = self.texture("item/bucket")?;
+        let tint = [16, 8, 0].map(|s| (tint >> s) & 0xFF);
+        // A resource pack may size each texture its own way.
+        let at = |t: &Tex, x, y| t.get(x * t.w / full.w, y * t.h / full.h);
+        let px = (0..full.w * full.h)
+            .map(|i| {
+                let (x, y) = (i % full.w, i / full.w);
+                if full.get(x, y) == at(&empty, x, y) {
+                    return [0; 4];
+                }
+                let [r, g, b, a] = at(still, x, y);
+                let c = |v: u8, t: u32| (u32::from(v) * t / 255) as u8;
+                [c(r, tint[0]), c(g, tint[1]), c(b, tint[2]), a]
+            })
+            .collect();
+        Some(Tex {
+            w: full.w,
+            h: full.h,
+            px,
+        })
+    }
+
     fn decode_texture(&self, path: &str) -> Option<Tex> {
+        if let Some(fluid) = path.strip_prefix(BUCKET_FLUID) {
+            return self.bucket_fluid(fluid);
+        }
         let file = locate(&self.root, &format!("textures/{path}.png"));
         let img = match crate::platform::assets::open_image(&file) {
             Ok(img) => img.to_rgba8(),
@@ -515,10 +631,12 @@ impl Assets {
         let mut chain: Vec<Arc<Json>> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let mut generated = false;
+        let mut coded = false;
         let mut current = path.to_string();
         for _ in 0..16 {
             if current.starts_with("builtin/") {
                 generated = current == "builtin/generated";
+                coded = current == "builtin/entity";
                 break;
             }
             if seen.contains(&current) {
@@ -557,6 +675,14 @@ impl Assets {
         {
             out.translucent = strip_namespace(kind) == "translucent";
         }
+        if let Some(layers) = chain
+            .iter()
+            .find_map(|n| n.get("neoforge_data")?.get("layers"))
+        {
+            for (i, data) in out.layer_data.iter_mut().enumerate() {
+                *data = layers.get(&i.to_string()).map_or(*data, FaceData::parse);
+            }
+        }
 
         for node in chain.iter().rev() {
             if let Some(Json::Obj(fields)) = node.get("textures") {
@@ -594,6 +720,25 @@ impl Assets {
                 }
             }
         }
+        // Drawn by code (`builtin/entity`): a GeckoLib model, if one fits.
+        if coded
+            && out.elements.is_empty()
+            && out.quads.is_empty()
+            && let Some((texture, quads)) = crate::entities::geckolib::item_quads(path)
+        {
+            out.textures.insert("geckolib".to_owned(), texture);
+            out.quads = quads;
+        }
+        // Else its item texture as a flat sprite, as its icon falls back to.
+        if coded
+            && out.elements.is_empty()
+            && out.quads.is_empty()
+            && !out.textures.contains_key("layer0")
+            && self.texture(path).is_some()
+        {
+            out.generated = true;
+            out.textures.insert("layer0".to_owned(), path.to_owned());
+        }
         out
     }
 }
@@ -605,6 +750,7 @@ pub struct FreeQuad {
     pub pos: [[f32; 3]; 4],
     pub uv: [[f32; 2]; 4],
     pub texture: String,
+    pub data: FaceData,
 }
 
 pub(crate) fn parse_free_quads(node: &Json) -> Vec<FreeQuad> {
@@ -626,7 +772,12 @@ pub(crate) fn parse_free_quads(node: &Json) -> Vec<FreeQuad> {
                 pos[i] = [n[0], n[1], n[2]];
                 uv[i] = [n[3], n[4]];
             }
-            Some(FreeQuad { pos, uv, texture })
+            Some(FreeQuad {
+                pos,
+                uv,
+                texture,
+                data: FaceData::of(q, FaceData::default()),
+            })
         })
         .collect()
 }
@@ -654,6 +805,7 @@ pub(crate) fn parse_elements(node: &Json) -> Vec<Elem> {
             })
         });
         let shade = e.get("shade").and_then(Json::as_bool).unwrap_or(true);
+        let data = FaceData::of(e, FaceData::default());
         let mut faces = Vec::new();
         if let Some(Json::Obj(fields)) = e.get("faces") {
             for (name, face) in fields {
@@ -674,6 +826,7 @@ pub(crate) fn parse_elements(node: &Json) -> Vec<Elem> {
                         .get("cullface")
                         .and_then(Json::as_str)
                         .and_then(dir_by_name),
+                    data: FaceData::of(face, data),
                 });
             }
         }
@@ -745,6 +898,107 @@ mod namespace_tests {
 }
 
 #[cfg(test)]
+mod face_data_tests {
+    use super::*;
+
+    const GLOW: FaceData = FaceData {
+        color: u32::MAX,
+        block_light: 15,
+        sky_light: 7,
+        ambient_occlusion: true,
+    };
+
+    #[test]
+    fn a_faces_data_replaces_its_elements_whole() {
+        let json = Json::parse(
+            r##"[{"from": [0,0,0], "to": [16,16,16],
+                "neoforge_data": {"block_light": 15, "sky_light": 7},
+                "faces": {
+                    "up": {"texture": "#t"},
+                    "down": {"texture": "#t", "neoforge_data":
+                        {"block_light": 99, "color": -65536, "ambient_occlusion": false}}}},
+                {"from": [0,0,0], "to": [1,1,1], "faces": {"up": {"texture": "#t"}}}]"##,
+        )
+        .unwrap();
+        let elems = parse_elements(&json);
+        assert_eq!(elems[0].faces[0].data, GLOW);
+        let own = FaceData {
+            color: 0xFFFF_0000,
+            block_light: 15,
+            sky_light: 0,
+            ambient_occlusion: false,
+        };
+        assert_eq!(elems[0].faces[1].data, own);
+        assert_eq!(elems[1].faces[0].data, FaceData::default());
+        assert_eq!(own.tinted([0.5; 3]), [0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn free_quads_and_item_layers_keep_their_light() {
+        let quads = Json::parse(
+            r##"[{"texture": "#t", "neoforge_data": {"block_light": 15, "sky_light": 7},
+                "vertices": [[0,0,0,0,0], [1,0,0,1,0], [1,1,0,1,1], [0,1,0,0,1]]}]"##,
+        )
+        .unwrap();
+        assert_eq!(parse_free_quads(&quads)[0].data, GLOW);
+
+        let root = std::env::temp_dir().join(format!("torch-face-data-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("models/item")).unwrap();
+        std::fs::write(
+            root.join("models/item/gem.json"),
+            r#"{"parent": "builtin/generated", "neoforge_data":
+                {"layers": {"1": {"block_light": 15, "sky_light": 7}}}}"#,
+        )
+        .unwrap();
+        let model = Assets::new(&root).model("item/gem");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(model.layer_data[0], FaceData::default());
+        assert_eq!(model.layer_data[1], GLOW);
+    }
+
+    #[test]
+    fn a_normals_length_carries_the_light() {
+        assert_eq!(
+            FaceData::default().lit_normal([0.0, 1.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        );
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let [x, y, z] = GLOW.lit_normal([s, -s, 0.0]);
+        // As `glow_levels` reads it.
+        let code = ((x * x + y * y + z * z).sqrt() - 1023.5) as u32;
+        assert_eq!((code & 15, code >> 4), (15, 7));
+    }
+
+    #[test]
+    fn a_mods_fluid_fills_the_bucket_where_waters_does() {
+        let assets = Assets::new(crate::assets_root());
+        let still = Tex {
+            w: 1,
+            h: 1,
+            px: vec![[200, 100, 50, 255]],
+        };
+        let mask = assets.bucket_mask(&still, 0xFF_80FF).unwrap();
+        let (full, empty) = (
+            assets.texture("item/water_bucket").unwrap(),
+            assets.texture("item/bucket").unwrap(),
+        );
+        let mut filled = 0;
+        for (i, px) in mask.px.iter().enumerate() {
+            if full.px[i] == empty.px[i] {
+                assert_eq!(px[3], 0, "pixel {i} is bucket");
+            } else {
+                assert_eq!(*px, [200, 50, 50, 255]);
+                filled += 1;
+            }
+        }
+        // The bucket's mouth, not its body.
+        assert!((10..60).contains(&filled), "{filled} pixels");
+        // No look known: no layer, so the empty bucket shows.
+        assert!(assets.texture("torch:bucket_fluid/nomod/nofluid").is_none());
+    }
+}
+
+#[cfg(test)]
 mod render_type_tests {
     use super::*;
 
@@ -771,6 +1025,40 @@ mod render_type_tests {
         let assets = Assets::new(&root);
         assert!(assets.model("block/glass").translucent);
         assert!(!assets.model("block/leaves").translucent);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod coded_tests {
+    use super::*;
+
+    #[test]
+    fn a_code_drawn_item_without_geometry_falls_back_to_its_sprite() {
+        let root = std::env::temp_dir().join(format!("torch-coded-{}", std::process::id()));
+        let models = root.join("models").join("item");
+        let textures = root.join("textures").join("item");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+        for name in ["staff", "orb"] {
+            std::fs::write(
+                models.join(format!("{name}.json")),
+                r#"{"parent": "builtin/entity"}"#,
+            )
+            .unwrap();
+        }
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+            .save(textures.join("staff.png"))
+            .unwrap();
+        let assets = Assets::new(&root);
+        let staff = assets.model("item/staff");
+        assert!(staff.generated);
+        assert_eq!(
+            staff.textures.get("layer0").map(String::as_str),
+            Some("item/staff")
+        );
+        // No texture either: left empty, for the icon's checker.
+        assert!(!assets.model("item/orb").generated);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

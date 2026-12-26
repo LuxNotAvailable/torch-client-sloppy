@@ -244,7 +244,22 @@ pub(crate) fn mount() {
     let mut plugins = Vec::new();
     let mut items = Vec::new();
     let mut entities = Vec::new();
+    let mut client = Vec::new();
+    let mut data = Vec::new();
+    let mut components = Vec::new();
+    let mut tabs = Vec::new();
+    let mut fluids = Vec::new();
     for package in packages {
+        if let Some(text) = package.fluids {
+            fluids.push((package.name.clone(), text));
+        }
+        if let Some(text) = package.tabs {
+            tabs.push((package.name.clone(), text));
+        }
+        if let Some(text) = package.components {
+            components.push((package.name.clone(), text));
+        }
+        data.extend(package.data);
         if let Some(wasm) = package.plugin {
             plugins.push((package.name.clone(), wasm));
         }
@@ -253,6 +268,9 @@ pub(crate) fn mount() {
         }
         if let Some(text) = package.entities {
             entities.push((package.name.clone(), text));
+        }
+        if let Some(text) = package.client {
+            client.push((package.name.clone(), text));
         }
         if let Some(text) = package.connected {
             connected.push((package.name.clone(), text));
@@ -263,8 +281,13 @@ pub(crate) fn mount() {
         layers.push(package.layer);
     }
     crate::blocks::modded::load_packages(&blocks);
+    crate::blocks::modded_fluids::load_packages(&fluids);
     crate::items::modded::load_packages(&items);
     crate::entities::modded::load_packages(&entities);
+    crate::entities::dumped::load_packages(&client);
+    crate::gui::creative::load_packages(&tabs);
+    mods::set_component_shapes(&components);
+    crate::items::recipe_index::set_packages(&data);
     crate::terrain::ctm::set_package_rules(connected);
     crate::modapi::load(plugins);
     if layers.is_empty() {

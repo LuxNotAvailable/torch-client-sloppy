@@ -46,6 +46,7 @@ impl ItemMeshes {
     }
 
     pub fn context_sensitive(&self, id: &str) -> bool {
+        let id = crate::items::modded::tints_key_item(id);
         let id = match crate::items::potions::parse_tint_key(id) {
             Some((item, _)) => item,
             None => crate::blockentities::banner::key_item(id),
@@ -57,6 +58,7 @@ impl ItemMeshes {
     }
 
     pub fn depends_on_using_item(&self, id: &str) -> bool {
+        let id = crate::items::modded::tints_key_item(id);
         let id = match crate::items::potions::parse_tint_key(id) {
             Some((item, _)) => item,
             None => crate::blockentities::banner::key_item(id),
@@ -68,6 +70,9 @@ impl ItemMeshes {
     }
 
     pub fn bake_pattern_icon(&self, key: &str, edge: u32) -> Option<image::RgbaImage> {
+        if crate::items::modded::parse_tints_key(key).is_some() {
+            return self.tinted_icon(key, edge);
+        }
         let (item, layers) = crate::blockentities::banner::parse_model_key(key)?;
         let root = self
             .assets
@@ -110,6 +115,37 @@ impl ItemMeshes {
     }
 
     pub fn build(&self, id: &str, ctx: &str, using: bool) -> Option<ItemMesh> {
+        let (quads, display, generated) = self.quads(id, ctx, using)?;
+        let packed = Packed::of(&quads);
+        let (vertices, indices) = triangulate(&quads, &packed);
+        if vertices.is_empty() {
+            return None;
+        }
+        Some(ItemMesh {
+            vertices,
+            indices,
+            image: packed.image,
+            display,
+            generated,
+        })
+    }
+
+    /// A stack's GUI icon with a plugin's per-stack tints
+    /// (`modded::tints_key`), rendered like a pattern icon.
+    fn tinted_icon(&self, key: &str, edge: u32) -> Option<image::RgbaImage> {
+        let (quads, display, _) = self.quads(key, "gui", false)?;
+        let transform = display.for_context(super::model::DisplayContext::Gui);
+        Some(raster::render(&quads, &transform, edge))
+    }
+
+    /// The quads an item key draws in `ctx`, its display transforms, and
+    /// whether they came from a flat sprite.
+    fn quads(
+        &self,
+        id: &str,
+        ctx: &str,
+        using: bool,
+    ) -> Option<(Vec<Quad>, DisplayTransforms, bool)> {
         let assets = self.assets;
         // `item@path`: the draw-time choices, as the icon took them. A model
         // that also turns on where it is drawn takes its own branches there.
@@ -123,6 +159,10 @@ impl ItemMeshes {
         };
         let (id, tint_override) = match crate::items::potions::parse_tint_key(id) {
             Some((item, color)) => (item, Some(rgb_of(color as i32))),
+            None => (id, None),
+        };
+        let (id, stack_tints) = match crate::items::modded::parse_tints_key(id) {
+            Some((item, tints)) => (item, Some(tints)),
             None => (id, None),
         };
         let root = assets
@@ -155,6 +195,12 @@ impl ItemMeshes {
                 if let Some(first) = part.tints.first_mut() {
                     *first = tint;
                 }
+            }
+        }
+        // A plugin's answer for this stack (Java's `ItemColor`) over the defaults.
+        if let Some(tints) = &stack_tints {
+            for part in &mut parts {
+                part.tints = tints.iter().map(|&c| rgb_of(c as i32)).collect();
             }
         }
 
@@ -233,18 +279,7 @@ impl ItemMeshes {
             display = assets.model("block/block").display;
         }
 
-        let packed = Packed::of(&quads);
-        let (vertices, indices) = triangulate(&quads, &packed);
-        if vertices.is_empty() {
-            return None;
-        }
-        Some(ItemMesh {
-            vertices,
-            indices,
-            image: packed.image,
-            display,
-            generated,
-        })
+        Some((quads, display, generated))
     }
 }
 
@@ -270,8 +305,10 @@ fn extruded_sprite(
         let Some(tex) = assets.texture(&path) else {
             break;
         };
-        let tint = tint_at(tints, index as i32);
-        sprite_faces(&tex, tint, out);
+        let data = model.layer_data[index];
+        let first = out.len();
+        sprite_faces(&tex, data.tinted(tint_at(tints, index as i32)), out);
+        out[first..].iter_mut().for_each(|q| q.data = data);
         drew = true;
     }
     drew
@@ -379,6 +416,7 @@ fn push_quad(
         uv: corners,
         tex: tex.clone(),
         color: [tint[0] * shade, tint[1] * shade, tint[2] * shade],
+        data: Default::default(),
     });
 }
 
@@ -447,6 +485,7 @@ fn triangulate(quads: &[Quad], packed: &Packed) -> (Vec<ItemVertex>, Vec<u32>) {
         let Some(normal) = quad_normal(&quad.pos) else {
             continue;
         };
+        let normal = quad.data.lit_normal(normal);
         let base = vertices.len() as u32;
         for i in 0..4 {
             vertices.push(ItemVertex {
@@ -529,6 +568,26 @@ mod tests {
             assert!((len - 1.0).abs() < 1e-4, "normal {:?}", v.normal);
         }
         assert_eq!((mesh.image.width(), mesh.image.height()), (16, 16));
+    }
+
+    #[test]
+    fn a_stack_s_own_tints_colour_its_mesh_and_icon() {
+        let Some(meshes) = meshes() else { return };
+        let blue = |m: &ItemMesh| {
+            m.vertices
+                .iter()
+                .any(|v| v.color[0] == 0.0 && v.color[1] == 0.0 && v.color[2] > 0.0)
+        };
+        let plain = meshes.build("leather_helmet", "gui", false).unwrap();
+        let key = crate::items::modded::tints_key("leather_helmet", &[0x0000FF]);
+        let dyed = meshes.build(&key, "gui", false).unwrap();
+        assert!(!blue(&plain) && blue(&dyed));
+        // The GUI bakes the same stack's icon through the pattern-icon slots.
+        let icon = meshes.bake_pattern_icon(&key, 32).unwrap();
+        assert!(
+            icon.pixels()
+                .any(|p| p[3] > 0 && p[2] > 0 && p[0] == 0 && p[1] == 0)
+        );
     }
 
     #[test]

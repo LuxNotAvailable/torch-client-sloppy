@@ -278,7 +278,8 @@ pub(super) fn collect_parts_with(
             out.push(Part {
                 model: strip_namespace(model).to_string(),
                 tints: parse_tints(assets, node),
-                synthetic: None,
+                // A modded chest, which its mod draws in code.
+                synthetic: crate::entities::dumped::chest_item(model).map(Synthetic::Chest),
                 local,
             });
         }
@@ -299,7 +300,10 @@ pub(super) fn collect_parts_with(
                         .and_then(Json::as_str)
                         .map(strip_namespace)
                         .unwrap_or("normal");
-                    Synthetic::Chest(format!("entity/chest/{}", texture))
+                    Synthetic::Chest(match texture.split_once(':') {
+                        Some((ns, path)) => format!("{ns}:entity/chest/{path}"),
+                        None => format!("entity/chest/{texture}"),
+                    })
                 }
                 "bed" => {
                     let part = inner
@@ -525,7 +529,8 @@ pub(super) fn model_quads(
                 pos,
                 uv: corners,
                 tex,
-                color: [tint[0] * shade, tint[1] * shade, tint[2] * shade],
+                color: face.data.tinted(tint.map(|c| c * shade)),
+                data: face.data,
             });
         }
     }
@@ -545,7 +550,8 @@ pub(super) fn model_quads(
             pos,
             uv: q.uv.map(|[u, v]| [u / 16.0, v / 16.0]),
             tex,
-            color: [shade; 3],
+            color: q.data.tinted([shade; 3]),
+            data: q.data,
         });
     }
 }
@@ -563,6 +569,7 @@ pub(super) fn cube_quads(tex: &Arc<Tex>, out: &mut Vec<Quad>) {
             uv: corners,
             tex: tex.clone(),
             color: [DIR_SHADE[dir]; 3],
+            data: Default::default(),
         });
     }
 }
@@ -607,6 +614,7 @@ fn entity_box(
             uv: corners,
             tex: tex.clone(),
             color: [DIR_SHADE[dir]; 3],
+            data: Default::default(),
         });
     }
 }
@@ -663,6 +671,7 @@ pub(super) fn baked_quads_posed(
                 uv: std::array::from_fn(|j| uv[j]),
                 tex: tex.clone(),
                 color: [DIR_SHADE[nearest_direction(world_normal)]; 3],
+                data: Default::default(),
             });
         }
     }
@@ -861,7 +870,7 @@ fn flat_icon(assets: &Assets, model: &Resolved, tints: &[[f32; 3]], dst: &mut Rg
         let Some(tex) = assets.texture(&path) else {
             continue;
         };
-        let tint = tint_at(tints, index as i32);
+        let tint = model.layer_data[index].tinted(tint_at(tints, index as i32));
         blit_scaled(&tex, tint, dst);
         drew = true;
     }
@@ -1439,6 +1448,10 @@ mod tests {
             return;
         }
         let cache = Assets::new(assets);
+        let glow = crate::items::model::FaceData {
+            block_light: 15,
+            ..Default::default()
+        };
         // An OBJ model as torch-convert bakes it: no elements, one quad.
         let model = Resolved {
             textures: HashMap::from([("3".to_owned(), "block/stone".to_owned())]),
@@ -1451,6 +1464,7 @@ mod tests {
                 ],
                 uv: [[0.0, 0.0], [0.0, 16.0], [16.0, 16.0], [16.0, 0.0]],
                 texture: "#3".to_owned(),
+                data: glow,
             }],
             ..Default::default()
         };
@@ -1460,6 +1474,7 @@ mod tests {
         assert_eq!(out[0].pos[2], [1.0, 1.0, 1.0]);
         assert_eq!(out[0].uv[2], [1.0, 1.0]);
         assert_eq!(out[0].color, [1.0; 3], "a top face is lit full");
+        assert_eq!(out[0].data, glow);
     }
 
     #[test]

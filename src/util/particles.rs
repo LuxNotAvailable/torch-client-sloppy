@@ -25,6 +25,7 @@ mod behavior;
 #[allow(unused_imports)]
 use behavior::*;
 mod fireworks;
+mod modded;
 #[allow(unused_imports)]
 use fireworks::*;
 mod ambient;
@@ -479,6 +480,12 @@ fn spawn_particles(
                 };
                 crate::util::level_events::spawn(&event, &mut ctx);
             }
+            ParticleEmit::Modded(modded) => {
+                packets += 1;
+                if let Some(atlas) = atlas {
+                    modded::spawn(&modded, atlas, world, eye, status, &mut live.0, rng);
+                }
+            }
             ParticleEmit::Explosion(explosion) => {
                 packets += 1;
                 let Some(atlas) = atlas else { continue };
@@ -864,13 +871,8 @@ fn add_level_particle(
     arg: Vec3,
     eye: Vec3,
 ) {
-    if !gate.override_limiter {
-        if eye.distance_squared(pos) > PARTICLE_CULL_DISTANCE_SQ {
-            return;
-        }
-        if !allow_particle(status, gate.always_show, rng) {
-            return;
-        }
+    if !passes(gate, status, pos, eye, rng) {
+        return;
     }
     if matches!(particle_kind, P::ExplosionEmitter) {
         spawn_explosion_seed(live, atlas, world, rng, status, pos, eye);
@@ -879,6 +881,29 @@ fn add_level_particle(
     let Some(recipe) = recipe(particle_kind, atlas, arg, rng) else {
         return;
     };
+    push_recipe(live, world, recipe, pos, rng);
+}
+
+/// The distance cull and the particles option, unless the limiter is off.
+fn passes(
+    gate: SpawnGate,
+    status: ParticleStatus,
+    pos: Vec3,
+    eye: Vec3,
+    rng: &mut JavaRandom,
+) -> bool {
+    gate.override_limiter
+        || (eye.distance_squared(pos) <= PARTICLE_CULL_DISTANCE_SQ
+            && allow_particle(status, gate.always_show, rng))
+}
+
+fn push_recipe(
+    live: &mut Vec<Particle>,
+    world: Option<&azalea_world::World>,
+    recipe: Recipe,
+    pos: Vec3,
+    rng: &mut JavaRandom,
+) {
     let mut particle = Particle::from_recipe(recipe, pos, rng.next_f32() / 20.0);
     particle.age = 1;
     advance_one_tick(&mut particle, world);

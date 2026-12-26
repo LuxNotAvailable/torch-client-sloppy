@@ -24,39 +24,56 @@ pub(crate) fn tile_uv(tile: u32, rows: u32) -> [f32; 4] {
     ]
 }
 
+/// Each particle type's sprite names: vanilla's bare (`flame`), mods'
+/// namespaced (`create:steam_jet`), as are mods' own sprites.
 fn particle_sprites() -> &'static HashMap<String, Vec<String>> {
     static SPRITES: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
     SPRITES.get_or_init(|| {
-        let dir = crate::assets_root().join("particles");
         let mut out = HashMap::new();
-        for path in crate::platform::assets::read_dir(&dir) {
-            if path.extension().is_none_or(|ext| ext != "json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(text) = crate::platform::assets::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(textures) = json.get("textures").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            let sprites: Vec<String> = textures
-                .iter()
-                .filter_map(crate::util::datapack::bare_id)
-                .map(str::to_owned)
-                .collect();
-            if !sprites.is_empty() {
-                out.insert(id.to_owned(), sprites);
+        sheets_in(&crate::assets_root().join("particles"), "", &mut out);
+        if let Some(root) = crate::assets_root().parent() {
+            for ns in crate::platform::assets::namespaces() {
+                sheets_in(
+                    &root.join(&ns).join("particles"),
+                    &format!("{ns}:"),
+                    &mut out,
+                );
             }
         }
         crate::log_info!("particles", "{} particle sprite sheets loaded", out.len());
         out
     })
+}
+
+fn sheets_in(dir: &std::path::Path, prefix: &str, out: &mut HashMap<String, Vec<String>>) {
+    for path in crate::platform::assets::read_dir(dir) {
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(sprites) =
+            crate::platform::assets::read_to_string(&path).and_then(|text| sheet_sprites(&text))
+        else {
+            continue;
+        };
+        out.insert(format!("{prefix}{id}"), sprites);
+    }
+}
+
+/// A particle definition's sprites; `None` for one with none (`{}`), which
+/// its mod draws itself.
+fn sheet_sprites(text: &str) -> Option<Vec<String>> {
+    let json = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let sprites: Vec<String> = json
+        .get("textures")?
+        .as_array()?
+        .iter()
+        .filter_map(crate::util::datapack::bare_id)
+        .map(str::to_owned)
+        .collect();
+    (!sprites.is_empty()).then_some(sprites)
 }
 
 pub(crate) fn build_atlas() -> ParticleAtlasData {
@@ -76,6 +93,29 @@ pub(crate) fn build_atlas() -> ParticleAtlasData {
             continue;
         };
         entries.push((stem, fit_tile(decoded.to_rgba8())));
+    }
+    // Mods' sprites, read where their definitions name them (subfolders too).
+    if let Some(root) = crate::assets_root().parent() {
+        let mut named: Vec<&str> = particle_sprites()
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .filter(|s| s.contains(':'))
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        for sprite in named {
+            let Some((ns, path)) = sprite.split_once(':').filter(|(_, p)| !p.contains("..")) else {
+                continue;
+            };
+            let file = root.join(ns).join(format!("textures/particle/{path}.png"));
+            let Some(bytes) = crate::platform::assets::read(&file) else {
+                continue;
+            };
+            if let Ok(decoded) = image::load_from_memory(&bytes) {
+                entries.push((sprite.to_owned(), fit_tile(decoded.to_rgba8())));
+            }
+        }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -143,5 +183,25 @@ fn blit(atlas: &mut [u8], tile: u32, atlas_w: u32, rgba: &image::RgbaImage) {
             let dst = (((oy + py) * atlas_w + (ox + px)) * 4) as usize;
             atlas[dst..dst + 4].copy_from_slice(&p.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mod_s_particle_definition_keeps_its_namespaced_sprites() {
+        let text = r#"{"textures": ["create:steam_jet_0", "minecraft:generic_1", "spark"]}"#;
+        assert_eq!(
+            sheet_sprites(text),
+            Some(vec![
+                "create:steam_jet_0".to_owned(),
+                "generic_1".to_owned(),
+                "spark".to_owned()
+            ])
+        );
+        assert_eq!(sheet_sprites("{}"), None);
+        assert_eq!(sheet_sprites(r#"{"textures": []}"#), None);
     }
 }

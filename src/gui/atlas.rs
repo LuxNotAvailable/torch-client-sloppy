@@ -14,9 +14,10 @@ const SERVER_ICON_COLUMNS: usize = 8;
 
 pub const BANNER_ICON_PX: u32 = crate::items::icons::MODEL_ICON;
 
-pub const BANNER_ICON_SLOTS: usize = 8;
+/// A full double chest plus the inventory (90), rounded to whole rows.
+pub const BANNER_ICON_SLOTS: usize = 96;
 
-const BANNER_ICON_COLUMNS: usize = 4;
+const BANNER_ICON_COLUMNS: usize = 32;
 
 pub const PLAYER_FACE_SLOTS: usize = 80;
 

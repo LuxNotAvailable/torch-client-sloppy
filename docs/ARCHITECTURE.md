@@ -32,7 +32,7 @@ meshes chunk sections (on `client`'s worker). `vk` (native Vulkan) draws them;
 | `draw` | the frame's non-terrain draw lists as plain data (entity meshes and instances, particle sprites, env parts) the game fills and `vk` reads | `mod.rs` |
 | `diag` | logging, profiler (`prof_span!`), perf reports, watchdog | `perf_report.rs` |
 | `eagler` | Eaglercraft websocket transport, server query | `mod.rs` |
-| `entities` | entity state, kind facts, models (`models/` by family), rigs, posing | `mod.rs`, `facts.rs` |
+| `entities` | entity state, kind facts, models (`models/` by family), rigs, posing; converted mods' GeckoLib models (`geckolib/`) and `client.json` looks (`dumped.rs`) | `mod.rs`, `facts.rs` |
 | `gui` | every screen, HUD, forms, options (incl. `antialias`), click GUI | `screens.rs`, `form.rs`, `option_codec.rs` |
 | `items` | item model definitions, dispatch, icons, meshes | `model.rs`, `dispatch.rs` |
 | `modapi` | the mod API host: loads packages' `plugin.wasm` (wasmi), feeds them modded block entities, draws their rigs (`docs/MOD_API.md`) | `mod.rs`, `store.rs`, `render.rs` |

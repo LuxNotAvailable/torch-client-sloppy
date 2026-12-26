@@ -1379,7 +1379,7 @@ pub(super) fn emit_fluid_ambient(
                 ctx.emit(&P::Underwater, rel(cell, [x, y, z]), Vec3::ZERO, false);
             }
         }
-        FluidKind::Empty => {}
+        FluidKind::Empty | FluidKind::Modded(_) => {}
     }
 }
 

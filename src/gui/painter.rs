@@ -763,7 +763,10 @@ impl<'a> Painter<'a> {
                 self.potion_layers(item, color, x, y);
                 return;
             }
-            if crate::blockentities::banner::is_model_key(id) {
+            // Banners and plugin-tinted stacks bake their icon on first sight.
+            if crate::blockentities::banner::is_model_key(id)
+                || crate::items::modded::parse_tints_key(id).is_some()
+            {
                 self.banner_icon(id, x, y);
                 return;
             }
@@ -867,7 +870,8 @@ impl<'a> Painter<'a> {
             return;
         }
 
-        let plain = crate::blockentities::banner::key_item(key);
+        let plain =
+            crate::items::modded::tints_key_item(crate::blockentities::banner::key_item(key));
         let Some(r) = self.atlas.item_for_size(plain, target_px) else {
             self.fill(x, y, ITEM_SIZE, ITEM_SIZE, 0xFFFF_00FF);
             return;

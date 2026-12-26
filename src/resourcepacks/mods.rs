@@ -26,6 +26,10 @@ const KEPT: &[&str] = &[
     "textures",
     "lang",
     "sounds",
+    "particles",
+    // GeckoLib models and animations (`entities::geckolib`).
+    "geo",
+    "animations",
 ];
 
 /// What one package gives the client.
@@ -38,10 +42,21 @@ pub(crate) struct Package {
     pub(crate) items: Option<String>,
     /// `entities.json`: its entity types' sizes (`entities::modded`).
     pub(crate) entities: Option<String>,
+    /// `client.json`: what its mods' client code draws (`entities::dumped`).
+    pub(crate) client: Option<String>,
     /// `connected.json`: Create-style connected textures.
     pub(crate) connected: Option<String>,
     /// `plugin.wasm`: ported client code (`docs/MOD_API.md`).
     pub(crate) plugin: Option<Vec<u8>>,
+    /// `creative_tabs.json`: its mods' creative tabs (`gui::creative`).
+    pub(crate) tabs: Option<String>,
+    /// `components.json`: its item components' wire shapes.
+    pub(crate) components: Option<String>,
+    /// `fluids.json`: its fluids' `FluidType`s (`blocks::modded_fluids`).
+    pub(crate) fluids: Option<String>,
+    /// `data/<ns>/recipe/**` and `data/<ns>/tags/item/**`, as `(key, text)`:
+    /// the recipe viewer's (`items::recipe_index`).
+    pub(crate) data: Vec<(String, String)>,
 }
 
 /// Every readable package in `dir`, in name order.
@@ -122,6 +137,37 @@ pub(crate) fn check_game(protocol: i32) {
     }
 }
 
+type Shapes = std::sync::Arc<std::collections::HashMap<String, Value>>;
+
+/// Mods' item component wire shapes by component (`components.json`).
+static COMPONENTS: std::sync::RwLock<Option<Shapes>> = std::sync::RwLock::new(None);
+
+/// The mounted packages' component shapes, for the item walker
+/// (`protocol::v767_items`).
+pub(crate) fn component_shapes() -> Shapes {
+    COMPONENTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The packages' `components.json`, as `(package, text)`. A component two
+/// packages both name keeps the first.
+pub(crate) fn set_component_shapes(packages: &[(String, String)]) {
+    let mut out = std::collections::HashMap::new();
+    for (package, text) in packages {
+        let Ok(Value::Object(shapes)) = serde_json::from_str::<Value>(text) else {
+            crate::log_warn!("mods", "{package}: its components.json doesn't read");
+            continue;
+        };
+        for (name, shape) in shapes {
+            out.entry(name).or_insert(shape);
+        }
+    }
+    *COMPONENTS.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(out));
+}
+
 fn package(path: &Path, name: &str) -> Result<Package, String> {
     let source = Source::open(path, "")?;
     let manifest: Value = source
@@ -165,8 +211,13 @@ fn package(path: &Path, name: &str) -> Result<Package, String> {
     }
     let mut bytes = Vec::new();
     let mut ranges = Vec::new();
+    let mut data = Vec::new();
     for file in source.files() {
         let key = file.trim_start_matches('/');
+        if key.starts_with("data/") && key.ends_with(".json") {
+            data.extend(source.read_text(&file).map(|text| (key.to_owned(), text)));
+            continue;
+        }
         if !kept(key, &namespaces) {
             continue;
         }
@@ -186,8 +237,13 @@ fn package(path: &Path, name: &str) -> Result<Package, String> {
         blocks: source.read_text("/blocks.json"),
         items: source.read_text("/items.json"),
         entities: source.read_text("/entities.json"),
+        client: source.read_text("/client.json"),
         connected: source.read_text("/connected.json"),
         plugin: source.read("/plugin.wasm"),
+        tabs: source.read_text("/creative_tabs.json"),
+        components: source.read_text("/components.json"),
+        fluids: source.read_text("/fluids.json"),
+        data,
     })
 }
 
@@ -212,7 +268,9 @@ mod tests {
         assert!(kept("assets/create/sounds/cogs.ogg", &own));
         assert!(kept("assets/create/sounds.json", &own));
         assert!(!kept("assets/other/sounds.json", &own));
-        assert!(!kept("assets/create/particles/spark.json", &own));
+        // Its particle definitions (`particle_assets`).
+        assert!(kept("assets/create/particles/spark.json", &own));
+        assert!(!kept("assets/create/shaders/core/x.json", &own));
         assert!(!kept("assets/create/textures", &own));
         assert!(!kept("torchmod.json", &own));
     }

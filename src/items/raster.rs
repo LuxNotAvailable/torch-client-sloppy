@@ -13,6 +13,8 @@ pub struct Quad {
     pub uv: [[f32; 2]; 4],
     pub tex: Arc<Tex>,
     pub color: [f32; 3],
+    /// Its light; `color` already holds its colour.
+    pub data: super::model::FaceData,
 }
 
 pub fn rotate_xyz(p: [f32; 3], deg: [f32; 3]) -> [f32; 3] {

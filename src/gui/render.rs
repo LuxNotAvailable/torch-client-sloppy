@@ -315,7 +315,7 @@ fn upload_banner_icons(
             },
             icon.as_raw().clone(),
         );
-        crate::gui::banner_icons::mark_ready(slot);
+        crate::gui::banner_icons::mark_ready(slot, &key);
     }
 }
 

@@ -6,7 +6,8 @@
 //! Searching takes words that must all match: a plain word matches the
 //! item's name or ID, `@word` its namespace, `#word` one of its tags.
 //!
-//! Recipes come from `items::recipe_index`, the game's own. There is no
+//! Recipes come from `items::recipe_index`: the game's own and converted
+//! mods' (a mod's own recipe type as a plain inputs -> outputs card). There is no
 //! cheat mode. A recipe's "+" moves its ingredients into the open
 //! workstation by the clicks a player would make, so any server takes it.
 
@@ -50,7 +51,8 @@ pub struct ViewerState {
     pub search: TextBox,
     page: usize,
     filtered: Vec<&'static str>,
-    filtered_for: Option<String>,
+    /// The search, and how many modded items the server had, it was for.
+    filtered_for: Option<(String, usize)>,
     bookmarks: Vec<&'static str>,
     bookmarks_loaded: bool,
     view: Option<View>,
@@ -142,15 +144,19 @@ impl ViewerState {
         let text = std::fs::read_to_string(bookmarks_path()).unwrap_or_default();
         self.bookmarks = text
             .lines()
-            .filter_map(|line| item(line.trim()).map(|d| d.id))
+            .filter_map(|line| recipe_index::item_id(line.trim()))
             .collect();
     }
 
     /// The items matching the search, rebuilt when it changes.
     fn filtered(&mut self) -> &[&'static str] {
-        if self.filtered_for.as_deref() != Some(self.search.text.as_str()) {
+        let key = (
+            self.search.text.clone(),
+            crate::protocol::modded_items().len(),
+        );
+        if self.filtered_for.as_ref() != Some(&key) {
             self.filtered = search(&self.search.text);
-            self.filtered_for = Some(self.search.text.clone());
+            self.filtered_for = Some(key);
             self.page = 0;
         }
         &self.filtered
@@ -192,8 +198,19 @@ pub fn container_width(screen: Screen) -> Option<f32> {
     }
 }
 
-/// Every item, in creative tab order, then any no tab lists.
-fn all_items() -> &'static [&'static str] {
+/// Every item, in creative tab order, then any no tab lists, then the
+/// server's modded items in its registry order.
+fn all_items() -> Vec<&'static str> {
+    let mut out = vanilla_items().to_vec();
+    out.extend(
+        crate::protocol::modded_items()
+            .into_iter()
+            .map(|(_, id)| id),
+    );
+    out
+}
+
+fn vanilla_items() -> &'static [&'static str] {
     static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
         let mut seen = std::collections::HashSet::new();
@@ -219,17 +236,20 @@ fn all_items() -> &'static [&'static str] {
 fn search(query: &str) -> Vec<&'static str> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
-        return all_items().to_vec();
+        return all_items();
     }
     let index = recipe_index::index();
     all_items()
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|id| {
-            let name = item(id).map(|d| d.name.to_lowercase()).unwrap_or_default();
+            let name = item(id).map_or_else(
+                || crate::gui::tooltip::lang_name(id).to_lowercase(),
+                |d| d.name.to_lowercase(),
+            );
+            let ns = id.split_once(':').map_or("minecraft", |(ns, _)| ns);
             words.iter().all(|word| {
                 if let Some(namespace) = word.strip_prefix('@') {
-                    "minecraft".contains(namespace)
+                    ns.contains(namespace)
                 } else if let Some(tag) = word.strip_prefix('#') {
                     index.tags_of(id).iter().any(|t| t.contains(tag))
                 } else {
@@ -424,7 +444,7 @@ pub fn draw_overlay(
 /// How tall one recipe's panel is, by category.
 fn recipe_h(category: Category) -> f32 {
     match category {
-        Category::Crafting => 62.0,
+        Category::Crafting | Category::Other(_) => 62.0,
         Category::Smelting | Category::Blasting | Category::Smoking | Category::Campfire => 44.0,
         Category::Stonecutting | Category::Smithing => 34.0,
     }
@@ -496,9 +516,7 @@ pub fn draw_view(
     slots: &[SlotStack],
     actions: &mut Vec<InvAction>,
 ) -> Option<SlotStack> {
-    let Some(view) = st.view.clone() else {
-        return None;
-    };
+    let view = st.view.clone()?;
     let index = recipe_index::index();
     let all = if view.uses {
         index.uses_of(view.item)
@@ -552,15 +570,15 @@ pub fn draw_view(
             // the icon raised to sit centred in what shows.
             let low = tab_y + 3.0;
             panel_filled(p, x, low, TAB_W, TAB_H, 0xFF9C_9C9C);
-            p.item_icon(category.icon(), x + 4.0, low + 2.0);
+            p.item_icon(index.icon(*category), x + 4.0, low + 2.0);
         }
         if ctx.hovering(x, tab_y, TAB_W, TAB_H) {
             hovered = Some(SlotStack {
                 custom_name: Some(vec![crate::text::Span {
-                    text: category.title().to_owned(),
+                    text: category.title(),
                     style: crate::text::Style::colored(0xFFFFFF),
                 }]),
-                ..stack(category.icon(), 1)
+                ..stack(index.icon(*category), 1)
             });
             if ctx.input.left_click && !selected {
                 next = Some(switch_to(*category));
@@ -577,7 +595,7 @@ pub fn draw_view(
         p.fill(x + 1.0, top, TAB_W - 2.0, 3.0, PANEL);
         p.fill(x + 1.0, top - 1.0, 2.0, 4.0, LIGHT);
         p.fill(x + TAB_W - 3.0, top - 1.0, 2.0, 3.0, PANEL);
-        p.item_icon(category.icon(), x + 4.0, tab_y + 4.0);
+        p.item_icon(index.icon(*category), x + 4.0, tab_y + 4.0);
     }
 
     // The workstation, in its own panel left of the window: an item like
@@ -585,7 +603,7 @@ pub fn draw_view(
     panel(p, left - 26.0, top + 4.0, 28.0, 28.0);
     let (wx, wy) = (left - 20.0, top + 10.0);
     slot(p, wx, wy);
-    let station = view.category.icon();
+    let station = index.icon(view.category);
     p.item_icon(station, wx, wy);
     if ctx.hovering(wx - 1.0, wy - 1.0, CELL, CELL) {
         p.slot_highlight(wx, wy);
@@ -613,7 +631,7 @@ pub fn draw_view(
         bar_x,
         top + 8.0,
         bar_w,
-        view.category.title(),
+        &view.category.title(),
         categories.len() > 1,
     );
     if step != 0 {
@@ -758,6 +776,7 @@ fn plan_fill(recipe: &Recipe, screen: Screen, slots: &[SlotStack]) -> Result<Fil
         Category::Campfire => return Err("Cooked on a campfire in the world".to_owned()),
         Category::Stonecutting => "a stonecutter",
         Category::Smithing => "a smithing table",
+        Category::Other(_) => return Err("Made in the mod's own machine".to_owned()),
     };
     // The input slots (a grid, row by row, `side` wide) and the player's.
     let (inputs, side, player): (Vec<u16>, usize, std::ops::Range<usize>) = match (
@@ -950,6 +969,30 @@ fn draw_recipe(
             }
             arrow(p, x + 74.0, arrow_y);
         }
+        // Inputs in a 3 by 3 grid, every output in two columns of small slots.
+        Category::Other(_) => {
+            let (gx, gy) = (x + 8.0, y + 4.0);
+            for (i, items) in recipe.inputs.iter().take(9).enumerate() {
+                small(
+                    p,
+                    items,
+                    gx + 1.0 + (i % 3) as f32 * CELL,
+                    gy + 1.0 + (i / 3) as f32 * CELL,
+                );
+            }
+            arrow(p, x + 64.0, arrow_y);
+            let outputs =
+                std::iter::once((recipe.output, recipe.count)).chain(recipe.more.iter().copied());
+            for (i, (id, count)) in outputs.take(6).enumerate() {
+                let (sx, sy) = (
+                    x + 92.0 + (i % 2) as f32 * CELL,
+                    gy + 1.0 + (i / 2) as f32 * CELL,
+                );
+                slot(p, sx, sy);
+                item(p, &[id], count, sx, sy);
+            }
+            return;
+        }
     }
     let out_y = if matches!(
         recipe.category,
@@ -985,6 +1028,7 @@ mod tests {
             inputs: vec![vec!["oak_planks"], vec!["oak_planks"]],
             output: "stick",
             count: 4,
+            more: Vec::new(),
             cooking: None,
         };
         let mut slots = vec![SlotStack::default(); 46];

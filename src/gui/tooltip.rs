@@ -21,6 +21,7 @@ const BLUE: u32 = 0x5555FF;
 const RED: u32 = 0xFF5555;
 const DARK_PURPLE: u32 = 0xAA00AA;
 const WHITE: u32 = 0xFFFFFF;
+const DARK_GREEN: u32 = 0x00AA00;
 
 /// The client's own strings (`torch.*`), under vanilla's English so a
 /// resource pack or language file can still replace them.
@@ -458,6 +459,133 @@ fn potion_lines(contents: &potions::PotionContents) -> Vec<Vec<Span>> {
     out
 }
 
+/// One attribute modifier a stack gives, as its tooltip line needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Modifier {
+    /// `EquipmentSlotGroup` order: any, mainhand, offhand, hand, feet,
+    /// legs, chest, head, armor, body.
+    pub slot: u8,
+    /// The attribute's path (`attack_damage`).
+    pub attribute: &'static str,
+    pub amount: f64,
+    /// 0 add, 1 multiply base, 2 multiply total.
+    pub operation: u8,
+    /// Vanilla's base attack damage or speed: shown with the player's base.
+    pub base: bool,
+    /// A `display` override's text, shown instead.
+    pub text: Option<Vec<Span>>,
+}
+
+const SLOT_GROUPS: [&str; 10] = [
+    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
+];
+
+/// A stack's attribute modifiers for its tooltip (none when hidden).
+pub(crate) fn modifiers(data: &azalea_inventory::ItemStackData) -> Option<Box<[Modifier]>> {
+    use azalea_inventory::components as comp;
+    use azalea_registry::builtin::DataComponentKind;
+    let shown = data
+        .get_component::<comp::TooltipDisplay>()
+        .is_none_or(|d| {
+            !d.hide_tooltip
+                && !d
+                    .hidden_components
+                    .contains(&DataComponentKind::AttributeModifiers)
+        });
+    let all = data.get_component::<comp::AttributeModifiers>()?;
+    let out: Box<[Modifier]> = all
+        .modifiers
+        .iter()
+        .filter(|_| shown)
+        .filter_map(|e| {
+            let text = match &e.display {
+                comp::AttributeModifierDisplay::Hidden => return None,
+                comp::AttributeModifierDisplay::Default => None,
+                comp::AttributeModifierDisplay::Override { text } => {
+                    Some(crate::client::chat_text::to_spans(text))
+                }
+            };
+            let id = e.modifier.id.to_string();
+            let attribute = e.kind.to_str();
+            Some(Modifier {
+                slot: e.slot as u8,
+                attribute: attribute.strip_prefix("minecraft:").unwrap_or(attribute),
+                amount: e.modifier.amount,
+                operation: e.modifier.operation as u8,
+                base: matches!(
+                    id.as_str(),
+                    "minecraft:base_attack_damage" | "minecraft:base_attack_speed"
+                ),
+                text,
+            })
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Vanilla's `addAttributeTooltips`: per slot group a blank line, "When in
+/// Main Hand:", then each modifier (`Display.Default`).
+fn modifier_lines(modifiers: &[Modifier]) -> Vec<Vec<Span>> {
+    let mut out = Vec::new();
+    for (slot, group) in SLOT_GROUPS.iter().enumerate() {
+        let mut first = true;
+        for m in modifiers.iter().filter(|m| m.slot as usize == slot) {
+            if first {
+                out.push(Vec::new());
+                out.push(plain(
+                    translate(&format!("item.modifiers.{group}"), &[]),
+                    GRAY,
+                ));
+                first = false;
+            }
+            if let Some(text) = &m.text {
+                out.push(text.clone());
+                continue;
+            }
+            // A player's base attack damage (1) and speed (4).
+            let amount = match (m.base, m.attribute) {
+                (true, "attack_damage") => m.amount + 1.0,
+                (true, "attack_speed") => m.amount + 4.0,
+                _ => m.amount,
+            };
+            let shown = if m.operation != 0 {
+                amount * 100.0
+            } else if m.attribute == "knockback_resistance" {
+                amount * 10.0
+            } else {
+                amount
+            };
+            let name = translate(&format!("attribute.name.{}", m.attribute), &[]);
+            // `Attribute.Sentiment`: these few aren't positive.
+            let (up, down) = match m.attribute {
+                "burning_time" | "fall_damage_multiplier" => (RED, BLUE),
+                "gravity" | "scale" | "waypoint_transmit_range" | "waypoint_receive_range" => {
+                    (GRAY, GRAY)
+                }
+                _ => (BLUE, RED),
+            };
+            let op = m.operation;
+            if m.base {
+                let text = translate(
+                    &format!("attribute.modifier.equals.{op}"),
+                    &[format_modifier(shown), name],
+                );
+                out.push(plain(format!(" {text}"), DARK_GREEN));
+            } else if amount > 0.0 {
+                let key = format!("attribute.modifier.plus.{op}");
+                out.push(plain(translate(&key, &[format_modifier(shown), name]), up));
+            } else if amount < 0.0 {
+                let key = format!("attribute.modifier.take.{op}");
+                out.push(plain(
+                    translate(&key, &[format_modifier(-shown), name]),
+                    down,
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn book_lines(book: &crate::session::Book) -> impl Iterator<Item = Vec<Span>> {
     let author = (!book.author.trim().is_empty())
         .then(|| plain(translate("book.byAuthor", &[book.author.clone()]), GRAY));
@@ -478,7 +606,10 @@ pub(crate) fn styled_hover_name(stack: &SlotStack) -> Vec<Span> {
     let def = item(stack.item);
     use crate::generated_items::Rarity;
     // Enchanted items rise a rarity, as vanilla (common and uncommon to rare).
-    let rarity = def.map(|d| match d.rarity {
+    let base = def
+        .map(|d| d.rarity)
+        .or_else(|| crate::items::modded::item_rarity(stack.item));
+    let rarity = base.map(|r| match r {
         Rarity::Common | Rarity::Uncommon if !stack.enchantments.is_empty() => Rarity::Rare,
         Rarity::Rare if !stack.enchantments.is_empty() => Rarity::Epic,
         r => r,
@@ -526,6 +657,10 @@ fn build_lines(stack: &SlotStack, advanced: bool) -> Vec<Vec<Span>> {
         out.push(inherit(line, DARK_PURPLE, true));
     }
 
+    if let Some(modifiers) = &stack.modifiers {
+        out.extend(modifier_lines(modifiers));
+    }
+
     if stack.unbreakable {
         out.push(plain(translate("item.unbreakable", &[]), BLUE));
     }
@@ -539,7 +674,11 @@ fn build_lines(stack: &SlotStack, advanced: bool) -> Vec<Vec<Span>> {
             );
             out.push(plain(text, WHITE));
         }
-        out.push(plain(format!("minecraft:{}", stack.item), DARK_GRAY));
+        let id = match stack.item.contains(':') {
+            true => stack.item.to_owned(),
+            false => format!("minecraft:{}", stack.item),
+        };
+        out.push(plain(id, DARK_GRAY));
         if stack.component_count > 0 {
             let text = translate("item.components", &[stack.component_count.to_string()]);
             out.push(plain(text, DARK_GRAY));
@@ -841,6 +980,54 @@ mod tests {
                 assert_eq!(&roman(n), v, "level {n}");
             }
         }
+    }
+
+    #[test]
+    fn a_sword_s_modifiers_read_as_vanilla_s() {
+        let m = |attribute, amount, operation, base| Modifier {
+            slot: 1,
+            attribute,
+            amount,
+            operation,
+            base,
+            text: None,
+        };
+        let stack = SlotStack {
+            item: "diamond_sword",
+            count: 1,
+            modifiers: Some(
+                [
+                    m("attack_damage", 6.0, 0, true),
+                    m("attack_speed", -2.4, 0, true),
+                    m("movement_speed", -0.1, 2, false),
+                    Modifier {
+                        slot: 7,
+                        ..m("knockback_resistance", 0.1, 0, false)
+                    },
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let lines = build_lines(&stack, false);
+        let text: Vec<String> = lines.iter().map(|l| text_of(l)).collect();
+        assert_eq!(
+            text,
+            [
+                "Diamond Sword",
+                "",
+                "When in Main Hand:",
+                " 7 Attack Damage",
+                " 1.6 Attack Speed",
+                "-10% Speed",
+                "",
+                "When on Head:",
+                "+1 Knockback Resistance",
+            ]
+        );
+        assert_eq!(lines[3][0].style.color, DARK_GREEN);
+        assert_eq!(lines[5][0].style.color, RED);
+        assert_eq!(lines[8][0].style.color, BLUE);
     }
 
     #[test]

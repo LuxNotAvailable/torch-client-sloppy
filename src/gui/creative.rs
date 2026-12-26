@@ -48,26 +48,78 @@ const MOD_TAB0: usize = CREATIVE_TABS.len() + 2;
 /// Mod tabs on each page after vanilla's: five a row, as NeoForge pages them.
 const TABS_PER_PAGE: usize = 10;
 
-/// A mod's items as one tab, in the server's (registration) order.
+/// A mod's tab: one its package lists (`title` its key), else its
+/// namespace's items in the server's (registration) order.
 struct ModTab {
     namespace: &'static str,
+    title: Option<String>,
     icon: &'static str,
     items: Vec<&'static str>,
 }
 
-/// One tab per mod the server has items from, rebuilt when its items change.
+/// A creative tab from a package's `creative_tabs.json`, as the mod built it.
+#[derive(Clone, Debug, PartialEq)]
+struct PackageTab {
+    title: String,
+    icon: String,
+    items: Vec<String>,
+}
+
+/// Packages' tabs, in package then file order; replaced at each mount.
+static PACKAGE_TABS: std::sync::Mutex<Vec<PackageTab>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads packages' `creative_tabs.json` (`(package, text)`).
+#[cfg_attr(
+    not(resource_packs),
+    allow(dead_code, reason = "packages mount with resource packs")
+)]
+pub(crate) fn load_packages(packages: &[(String, String)]) {
+    let mut tabs = Vec::new();
+    for (package, text) in packages {
+        let Ok(serde_json::Value::Array(list)) = serde_json::from_str(text) else {
+            crate::log_warn!("creative", "{package}: its creative_tabs.json doesn't read");
+            continue;
+        };
+        for tab in list {
+            let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+            tabs.push(PackageTab {
+                title: s(&tab["title"]),
+                icon: s(&tab["icon"]),
+                items: tab["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(s)
+                    .collect(),
+            });
+        }
+    }
+    *PACKAGE_TABS.lock().unwrap_or_else(|e| e.into_inner()) = tabs;
+}
+
+/// The mods' tabs for the server's items, rebuilt when they or the
+/// packages change.
 fn mod_tabs() -> std::sync::Arc<Vec<ModTab>> {
-    type Cache = Option<(Vec<(u32, &'static str)>, std::sync::Arc<Vec<ModTab>>)>;
+    type Cache = Option<(
+        Vec<(u32, &'static str)>,
+        Vec<PackageTab>,
+        std::sync::Arc<Vec<ModTab>>,
+    )>;
     static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
     let items = crate::protocol::modded_items();
+    let packaged = PACKAGE_TABS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut cache = CACHE.lock().unwrap();
-    if let Some((seen, tabs)) = cache.as_ref()
+    if let Some((seen, seen_tabs, tabs)) = cache.as_ref()
         && *seen == items
+        && *seen_tabs == packaged
     {
         return tabs.clone();
     }
-    let tabs = std::sync::Arc::new(group_mod_tabs(&items));
-    *cache = Some((items, tabs.clone()));
+    let tabs = std::sync::Arc::new(group_mod_tabs(&items, &packaged));
+    *cache = Some((items, packaged, tabs.clone()));
     TABS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tabs
 }
@@ -75,15 +127,45 @@ fn mod_tabs() -> std::sync::Arc<Vec<ModTab>> {
 /// Bumped each time [`mod_tabs`] rebuilds: a mod tab's index may name another mod.
 static TABS_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Items (in id order) as one tab per namespace, each led by its first item.
-fn group_mod_tabs(items: &[(u32, &'static str)]) -> Vec<ModTab> {
+/// The packages' tabs, cut to the items the server has; then the items no
+/// such tab holds (in id order) as one tab per namespace, each led by its
+/// first item.
+fn group_mod_tabs(items: &[(u32, &'static str)], packaged: &[PackageTab]) -> Vec<ModTab> {
+    let namespace = |id: &'static str| id.split_once(':').map_or(id, |(ns, _)| ns);
+    let known: std::collections::HashMap<&str, &'static str> =
+        items.iter().map(|&(_, id)| (id, id)).collect();
+    let mut placed = std::collections::HashSet::new();
     let mut tabs: Vec<ModTab> = Vec::new();
+    for p in packaged {
+        let list: Vec<&'static str> = p
+            .items
+            .iter()
+            .filter_map(|i| known.get(i.as_str()).copied())
+            .collect();
+        let Some(&first) = list.first() else {
+            continue;
+        };
+        placed.extend(list.iter().copied());
+        tabs.push(ModTab {
+            namespace: namespace(first),
+            title: Some(p.title.clone()),
+            icon: known.get(p.icon.as_str()).copied().unwrap_or(first),
+            items: list,
+        });
+    }
     for &(_, id) in items {
-        let ns = id.split_once(':').map_or(id, |(ns, _)| ns);
-        match tabs.iter_mut().find(|t| t.namespace == ns) {
+        if placed.contains(id) {
+            continue;
+        }
+        let ns = namespace(id);
+        match tabs
+            .iter_mut()
+            .find(|t| t.title.is_none() && t.namespace == ns)
+        {
             Some(tab) => tab.items.push(id),
             None => tabs.push(ModTab {
                 namespace: ns,
+                title: None,
                 icon: id,
                 items: vec![id],
             }),
@@ -92,13 +174,22 @@ fn group_mod_tabs(items: &[(u32, &'static str)]) -> Vec<ModTab> {
     tabs
 }
 
+/// A package tab's title: its key translated; a key the language lacks
+/// shows the mod's title, a literal (a dumped `getString`) as written.
+fn package_title(title: &str, ns: &str) -> &'static str {
+    if crate::gui::tooltip::has_translation(title) {
+        return intern(crate::gui::tooltip::translate(title, &[]));
+    }
+    if title.is_empty() || (!title.contains(' ') && title.contains('.')) {
+        return mod_title(ns);
+    }
+    intern(title.to_owned())
+}
+
 /// A mod's tab title: its main creative tab's name from the language
 /// (`itemGroup.create.base`, `itemGroup.create`), else its namespace.
 /// Looked up each time, so a language change shows.
 fn mod_title(ns: &str) -> &'static str {
-    // Interned by text: each distinct title leaks once.
-    static TITLES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
-        std::sync::LazyLock::new(Default::default);
     let title = [format!("itemGroup.{ns}.base"), format!("itemGroup.{ns}")]
         .into_iter()
         .find(|k| crate::gui::tooltip::has_translation(k))
@@ -109,6 +200,14 @@ fn mod_title(ns: &str) -> &'static str {
                 .map(|f| f.to_uppercase().chain(c).collect())
                 .unwrap_or_default()
         });
+    intern(title)
+}
+
+/// `title` as a `&'static str`.
+fn intern(title: String) -> &'static str {
+    // Interned by text: each distinct title leaks once.
+    static TITLES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
     let mut titles = TITLES.lock().unwrap();
     if let Some(&t) = titles.get(title.as_str()) {
         return t;
@@ -221,9 +320,13 @@ fn tab_info(i: usize) -> TabInfo {
         i if i >= MOD_TAB0 => {
             let tabs = mod_tabs();
             let k = i - MOD_TAB0;
-            let (title, icon) = tabs
-                .get(k)
-                .map_or(("", "barrier"), |t| (mod_title(t.namespace), t.icon));
+            let (title, icon) = tabs.get(k).map_or(("", "barrier"), |t| {
+                let title = match &t.title {
+                    Some(title) => package_title(title, t.namespace),
+                    None => mod_title(t.namespace),
+                };
+                (title, t.icon)
+            });
             let slot = k % TABS_PER_PAGE;
             TabInfo {
                 title,
@@ -1150,12 +1253,15 @@ mod tests {
 
     #[test]
     fn mod_items_group_by_namespace_in_registry_order() {
-        let tabs = group_mod_tabs(&[
-            (2000, "create:cogwheel"),
-            (2001, "create:shaft"),
-            (2002, "farmersdelight:tomato"),
-            (2003, "create:belt_connector"),
-        ]);
+        let tabs = group_mod_tabs(
+            &[
+                (2000, "create:cogwheel"),
+                (2001, "create:shaft"),
+                (2002, "farmersdelight:tomato"),
+                (2003, "create:belt_connector"),
+            ],
+            &[],
+        );
         let got: Vec<(&str, &str, Vec<&str>)> = tabs
             .iter()
             .map(|t| (t.namespace, t.icon, t.items.clone()))
@@ -1175,6 +1281,54 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn package_tabs_come_first_in_their_order_and_the_rest_by_namespace() {
+        let tab = |title: &str, icon: &str, items: &[&str]| PackageTab {
+            title: title.to_owned(),
+            icon: icon.to_owned(),
+            items: items.iter().map(|s| s.to_string()).collect(),
+        };
+        let tabs = group_mod_tabs(
+            &[
+                (2000, "deco:brick"),
+                (2001, "deco:lamp"),
+                (2002, "deco:loose"),
+                (2003, "fd:pan"),
+            ],
+            &[
+                tab(
+                    "itemGroup.deco.props",
+                    "deco:missing",
+                    &["deco:lamp", "other:gone"],
+                ),
+                tab(
+                    "itemGroup.deco.bricks",
+                    "deco:brick",
+                    &["deco:brick", "deco:lamp"],
+                ),
+                tab("empty", "x:y", &["x:y"]),
+            ],
+        );
+        let got: Vec<(Option<&str>, &str, Vec<&str>)> = tabs
+            .iter()
+            .map(|t| (t.title.as_deref(), t.icon, t.items.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("itemGroup.deco.props"), "deco:lamp", vec!["deco:lamp"]),
+                (
+                    Some("itemGroup.deco.bricks"),
+                    "deco:brick",
+                    vec!["deco:brick", "deco:lamp"]
+                ),
+                (None, "deco:loose", vec!["deco:loose"]),
+                (None, "fd:pan", vec!["fd:pan"]),
+            ]
+        );
+        assert_eq!(package_title("Vanilla Backport", "vb"), "Vanilla Backport");
     }
 
     #[test]
