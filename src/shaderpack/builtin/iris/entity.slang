@@ -41,6 +41,14 @@ IrisVkIn iris_vk_in(IrisVertexIn raw) {
     IrisVkIn e;
     float3 p = asfloat(vert.Load3(v));
     float3 n = asfloat(vert.Load3(v + 12));
+    // A mod's glowing face: its least light in the normal's length
+    // (`glow_levels` in shaders/world.slang). Packs get a unit normal.
+    float2 glow = float2(0.0);
+    if (dot(n, n) > 4.0) {
+        uint lit = uint(max(length(n) - 1023.5, 0.0));
+        glow = float2(lit & 15, lit >> 4) * 16.0;
+        n = normalize(n);
+    }
     uint mesh = iris_vk_inst(at);
     if (iris_buffer(IRIS_SLOT_iris_vk_mesh).Load4(16 * mesh).w != 0) {
         ByteAddressBuffer parts = iris_buffer(IRIS_SLOT_iris_vk_part);
@@ -71,6 +79,7 @@ IrisVkIn iris_vk_in(IrisVertexIn raw) {
     e.overlay = float4(light0.w < 0.5 ? float3(1.0, 0.0, 0.0) : float3(1.0), clamp(1.0 - light1.w, 0.0, 1.0));
     uint mode = iris_vk_inst(at + 28);
     e.light = mode == 2 ? float2(240.0) : asfloat(uint2(iris_vk_inst(at + 26), iris_vk_inst(at + 27)));
+    e.light = max(e.light, glow);
     e.flags = (mode == 1 || mode == 2) ? 1u : 0u;
     float4 m0 = iris_vk_f4(at + 30);
     float4 m1 = iris_vk_f4(at + 34);

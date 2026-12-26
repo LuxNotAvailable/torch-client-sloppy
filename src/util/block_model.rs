@@ -557,9 +557,23 @@ pub fn is_solid(state: azalea::block::BlockState) -> bool {
 pub enum EyeFluid {
     Water,
     Lava,
+    /// A mod's, by `blocks::modded_fluids`' id.
+    Modded(u16),
 }
 
-fn fluid_at(block: &crate::blocks::info::StateInfo) -> Option<(EyeFluid, u8)> {
+fn fluid_at(state: azalea::block::BlockState) -> Option<(EyeFluid, u8)> {
+    use azalea::block::fluid_state::{FluidKind, FluidState};
+    if !state.is_vanilla() {
+        let fluid = FluidState::from(state);
+        let kind = match fluid.kind {
+            FluidKind::Water => EyeFluid::Water,
+            FluidKind::Lava => EyeFluid::Lava,
+            FluidKind::Modded(id) => EyeFluid::Modded(id),
+            FluidKind::Empty => return None,
+        };
+        return Some((kind, fluid.amount));
+    }
+    let block = crate::blocks::info::info(state);
     let name = block.id;
     let level_amount = || {
         let level: u32 = block.get("level").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -611,14 +625,15 @@ pub fn eye_fluid_at(x: f64, y: f64, z: f64) -> Option<EyeFluid> {
     let pos =
         azalea_core::position::BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let state = world.get_block_state(pos)?;
-    let (kind, amount) = fluid_at(crate::blocks::info::info(state))?;
+    let (kind, amount) = fluid_at(state)?;
 
     let same_above = world
         .get_block_state(pos.up(1))
-        .and_then(|s| fluid_at(crate::blocks::info::info(s)))
+        .and_then(fluid_at)
         .is_some_and(|(above_kind, _)| above_kind == kind);
 
-    let height = if amount == 8 || same_above {
+    let modded = matches!(kind, EyeFluid::Modded(_));
+    let height = if same_above || amount == 8 && !modded {
         1.0
     } else {
         amount as f32 / 9.0

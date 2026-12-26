@@ -419,8 +419,13 @@ fn update_clouds(
     // Under water the clouds sit past the water fog's end (vanilla's
     // `cloudEnd`), so they're fogged out entirely.
     let [eye_x, eye_y, eye_z] = view.tick_eye();
-    let underwater = crate::util::block_model::eye_fluid_at(eye_x, eye_y, eye_z)
-        == Some(crate::util::block_model::EyeFluid::Water);
+    let underwater = matches!(
+        crate::util::block_model::eye_fluid_at(eye_x, eye_y, eye_z),
+        Some(
+            crate::util::block_model::EyeFluid::Water
+                | crate::util::block_model::EyeFluid::Modded(_)
+        )
+    );
     if status == CloudStatus::Off || color.alpha() == 0 || underwater || gui.in_menu() {
         return;
     }

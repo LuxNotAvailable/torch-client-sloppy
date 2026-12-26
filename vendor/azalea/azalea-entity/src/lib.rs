@@ -20,7 +20,7 @@ use std::{
 };
 
 pub use attributes::Attributes;
-use azalea_block::fluid_state::FluidKind;
+use azalea_block::fluid_state::{FluidKind, ModdedFluid};
 use azalea_buf::AzBuf;
 use azalea_core::{
     aabb::Aabb,
@@ -237,6 +237,9 @@ pub struct Physics {
     pub water_fluid_height: f64,
     pub lava_fluid_height: f64,
     pub was_touching_water: bool,
+    /// Modded fluids touched (NeoForge's `forgeFluidTypeHeight`): the height
+    /// above the feet by fluid type.
+    pub modded_fluid_heights: Vec<(ModdedFluid, f64)>,
 
     pub fall_distance: f64,
     pub remaining_fire_ticks: i32,
@@ -272,6 +275,7 @@ impl Physics {
             water_fluid_height: 0.,
             lava_fluid_height: 0.,
             was_touching_water: false,
+            modded_fluid_heights: Vec::new(),
 
             fall_distance: 0.,
             remaining_fire_ticks: 0,
@@ -312,6 +316,20 @@ impl Physics {
     }
     pub fn is_in_lava(&self) -> bool {
         self.lava_fluid_height > 0.
+    }
+
+    /// NeoForge's `getMaxHeightFluidType`, when that's a modded one.
+    pub fn deepest_modded_fluid(&self) -> Option<(ModdedFluid, f64)> {
+        self.modded_fluid_heights
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, h)| *h > self.water_fluid_height.max(self.lava_fluid_height))
+    }
+
+    /// In a modded fluid whose type allows swimming.
+    pub fn is_in_swimmable_modded_fluid(&self) -> bool {
+        self.modded_fluid_heights.iter().any(|(f, _)| f.can_swim)
     }
 
     pub fn set_old_pos(&mut self, pos: Position) {

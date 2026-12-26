@@ -364,6 +364,12 @@ impl MeshBuf {
     ) {
         let base = self.verts.len() as u32;
         let shade = shade_to_linear_q(lit.face_shade);
+        // The face's own colour (`neoforge_data`): sRGB for packs, whose
+        // tints are, linear here.
+        let own = quad.data().map(|d| d.tinted([1.0; 3]));
+        let tint = own.map_or(tint, |own| {
+            std::array::from_fn(|k| tint[k] * shade_to_linear_q(own[k]))
+        });
         for i in 0..4 {
             let p = quad.pos[i];
             let ao = shade_to_linear_q(lit.shade[i]);
@@ -371,7 +377,10 @@ impl MeshBuf {
             #[cfg(feature = "shader_support")]
             let color = match &self.pack_block {
                 Some(block) => {
-                    let quad_tint = if quad.tint >= 0 { block.tint } else { [1.0; 3] };
+                    let mut quad_tint = if quad.tint >= 0 { block.tint } else { [1.0; 3] };
+                    if let Some(own) = own {
+                        quad_tint = std::array::from_fn(|k| quad_tint[k] * own[k]);
+                    }
                     pack_color(block.color(quad_tint, lit.face_shade, lit.shade[i]))
                 }
                 None => color,
@@ -821,7 +830,9 @@ fn emit_baked(
             }
             let face_shade = quad.shade(cardinal);
             // No ambient occlusion on light sources (vanilla's `useAmbientOcclusion`).
-            let lit = if smooth && rb.emission == 0 {
+            let data = quad.data();
+            let ao = data.is_none_or(|d| d.ambient_occlusion);
+            let mut lit = if smooth && ao && rb.emission == 0 {
                 lighter::ambient_occlusion(
                     occ,
                     (bx, by, bz),
@@ -838,6 +849,13 @@ fn emit_baked(
                 };
                 QuadLight::flat(face_shade, flat_light_coords(occ, (bx, by, bz), light_at))
             };
+            if let Some(d) = data {
+                // At least the face's own light (`applyBakedLighting`).
+                let least = [d.block_light, d.sky_light].map(|l| f32::from(l) * 16.0);
+                for l in &mut lit.light {
+                    *l = [l[0].max(least[0]), l[1].max(least[1])];
+                }
+            }
             let quad_tint = if quad.tint >= 0 {
                 tint
             } else {
@@ -1581,5 +1599,116 @@ mod pane_tests {
             .filter(|q| q.iter().all(|v| v.pos[1] == q[0].pos[1]))
             .count();
         assert_eq!(caps, 0);
+    }
+}
+
+#[cfg(test)]
+mod face_data_tests {
+    use super::*;
+    use crate::items::model::{Resolved, parse_elements};
+
+    /// A block with only a top face, `extra` in its JSON.
+    fn top(extra: &str) -> RenderedBlock {
+        crate::blocks::tests::atlas_once();
+        let json = crate::items::json::Json::parse(&format!(
+            r##"[{{"from": [0,0,0], "to": [16,16,16],
+                "faces": {{"up": {{"texture": "#t" {extra}}}}}}}]"##
+        ))
+        .unwrap();
+        let model = Resolved {
+            textures: [("t".to_owned(), "block/stone".to_owned())].into(),
+            elements: parse_elements(&json),
+            ..Resolved::default()
+        };
+        let rows = crate::ATLAS_ROWS.get().copied().unwrap_or(16);
+        let baked = crate::blocks::bake::bake_resolved(&model, Default::default(), rows);
+        let stone = azalea_registry::builtin::BlockKind::Stone;
+        RenderedBlock {
+            geom: BlockGeom::Model(std::sync::Arc::new(crate::blocks::BakedBlock {
+                parts: vec![crate::blocks::bake::BakedSlot {
+                    choices: vec![std::sync::Arc::new(baked)],
+                    weights: vec![1],
+                    total: 1,
+                }],
+                ..Default::default()
+            })),
+            ..crate::util::block_model::block_visual(stone.into())
+        }
+    }
+
+    fn lit(block: u8, sky: u8) -> Occupancy {
+        let mut occ = Occupancy::new(0, 0, -2, 20);
+        for y in -2..18 {
+            for x in -1..17 {
+                for z in -1..17 {
+                    occ.set_light(x, y, z, block, sky);
+                }
+            }
+        }
+        occ
+    }
+
+    fn mesh(rb: &RenderedBlock, occ: &Occupancy) -> Vec<PackedVertex> {
+        let verts = build_section_mesh(&[(1, 1, 1, rb)], 0, 0, 0, 16, occ)
+            .0
+            .verts;
+        assert_eq!(verts.len(), 4);
+        verts
+    }
+
+    const GLOW: &str = r#", "neoforge_data": {"block_light": 12, "sky_light": 3}"#;
+
+    #[test]
+    fn a_lit_face_takes_the_brighter_of_its_light_and_the_worlds() {
+        let glow = top(GLOW);
+        for ((block, sky), want) in [
+            ((0, 0), [192, 48]),
+            ((15, 15), [240, 240]),
+            ((2, 15), [192, 240]),
+        ] {
+            for v in mesh(&glow, &lit(block, sky)) {
+                assert_eq!(v.light[..2], want, "world light {block}, {sky}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambient_occlusion_off_keeps_a_corner_bright() {
+        let mut occ = lit(8, 8);
+        occ.set_solid(2, 2, 1);
+        occ.set_full_cube(2, 2, 1);
+        let shades = |rb: &RenderedBlock| -> Vec<[u8; 4]> {
+            mesh(rb, &occ).iter().map(|v| v.color).collect()
+        };
+        let plain = shades(&top(""));
+        assert!(plain.iter().any(|c| *c != plain[0]), "no AO to turn off");
+        let off = shades(&top(r#", "neoforge_data": {"ambient_occlusion": false}"#));
+        assert!(off.iter().all(|c| c[..3] == [255; 3]), "{off:?}");
+    }
+
+    #[test]
+    fn a_faces_colour_multiplies_it() {
+        let red = top(r#", "neoforge_data": {"color": "ffff0000"}"#);
+        for v in mesh(&red, &lit(15, 15)) {
+            assert_eq!(v.color[..3], [255, 0, 0]);
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn faces_of_different_light_do_not_merge() {
+        let (plain, glow) = (top(""), top(GLOW));
+        let blocks = [
+            (1, 1, 1, &plain),
+            (2, 1, 1, &plain),
+            (3, 1, 1, &glow),
+            (4, 1, 1, &glow),
+        ];
+        let buf = build_section_mesh(&blocks, 0, 0, 0, 16, &lit(0, 0)).0;
+        assert_eq!(buf.idx.len(), 24);
+        let mut packed = crate::vk::packed::pack(&buf.verts, &buf.idx, 0, false);
+        let mut counts = [24, 0, 0, 0, 0, 0, 0];
+        crate::vk::packed::merge(&mut packed, &mut counts, &mut [], 0, false);
+        assert_eq!(counts[0], 12, "one rectangle for each light");
     }
 }

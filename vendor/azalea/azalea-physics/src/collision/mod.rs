@@ -33,7 +33,8 @@ use tracing::warn;
 use self::world_collisions::{PowderSnowCollision, get_block_collisions_for};
 use crate::{
     block_speed_factor, client_movement::ClientMovementState,
-    collision::entity_collisions::AabbQuery, get_block_pos_below_that_affects_movement,
+    collision::entity_collisions::AabbQuery, fluids::touch_modded_fluids,
+    get_block_pos_below_that_affects_movement,
     travel::no_collision,
 };
 
@@ -193,6 +194,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     let move_distance_sqr = collide_result.length_squared();
 
     let position = &mut ctx.position;
+    let position_before = ***position;
     let physics = &mut *ctx.physics;
     let world = ctx.world;
 
@@ -226,6 +228,13 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
     let block_pos_below = azalea_entity::on_pos_legacy(&world.chunks, **position);
     let block_state_below = world.get_block_state(block_pos_below).unwrap_or_default();
+
+    // NeoForge's `checkFallDamage` out of water updates every fluid type
+    // where the move ended, pushing a second time.
+    if !physics.is_in_water() && !ctx.abilities.is_some_and(|a| a.flying) {
+        let moved = physics.bounding_box.move_relative(***position - position_before);
+        touch_modded_fluids(physics, world, moved);
+    }
 
     check_fall_damage(
         physics,

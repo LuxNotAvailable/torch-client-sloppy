@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::items::model::{
-    Assets, Elem, FaceDef, Resolved, corner_uv, default_face_uv, face_positions,
+    Assets, Elem, FaceData, FaceDef, Resolved, corner_uv, default_face_uv, face_positions,
 };
 use crate::items::raster;
 use crate::terrain::{ATLAS_COLS, TILE_PX};
@@ -50,8 +50,20 @@ pub struct BakedQuad {
     pub face: u8,
     pub cull: Option<u8>,
     pub shaded: bool,
-    pub tint: i32,
+    /// The tint index, -1 for none, with the face's `FaceData` packed above
+    /// it (`pack_tint`): the sign still says whether it is tinted.
+    pub tint: i64,
     pub opaque: bool,
+}
+
+/// `index` with `data` in bits 16 up (light 8, no AO 1, inverted colour 32),
+/// xored in so -1 stays negative. Plain faces keep the bare index.
+fn pack_tint(index: i32, data: FaceData) -> i64 {
+    let extra = i64::from(data.block_light)
+        | i64::from(data.sky_light) << 4
+        | i64::from(!data.ambient_occlusion) << 8
+        | i64::from(!data.color) << 9;
+    i64::from(index.clamp(-1, 0x7FFF)) ^ (extra << 16)
 }
 
 impl BakedQuad {
@@ -62,6 +74,18 @@ impl BakedQuad {
         } else {
             cardinal[crate::client::dimension::UP]
         }
+    }
+
+    /// The face's `neoforge_data`, if it has any.
+    #[inline]
+    pub fn data(&self) -> Option<FaceData> {
+        let extra = (self.tint ^ (self.tint >> 63)) >> 16;
+        (extra != 0).then_some(FaceData {
+            color: !((extra >> 9) as u32),
+            block_light: (extra & 15) as u8,
+            sky_light: (extra >> 4 & 15) as u8,
+            ambient_occlusion: extra >> 8 & 1 == 0,
+        })
     }
 }
 
@@ -259,7 +283,7 @@ pub fn bake_resolved(resolved: &Resolved, rot: Rot, atlas_rows: u32) -> BakedMod
                 face: rotated_dir as u8,
                 cull,
                 shaded: elem.shade,
-                tint: face.tint,
+                tint: pack_tint(face.tint, face.data),
                 opaque: face_opaque,
             });
         }
@@ -308,7 +332,7 @@ fn bake_free_quad(
         face: face as u8,
         cull: None,
         shaded: true,
-        tint: -1,
+        tint: pack_tint(-1, quad.data),
         opaque: texture_is_opaque(&path),
     });
 }

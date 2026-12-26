@@ -15,7 +15,42 @@ pub enum FluidKind {
     Empty,
     Water,
     Lava,
+    /// A mod's fluid, by the client's id for its source fluid
+    /// ([`MODDED_FLUIDS`]).
+    Modded(u16),
 }
+
+/// What NeoForge's `FluidType` says about moving in a mod's fluid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModdedFluid {
+    /// Its `FluidType`: heights and flow add up by type, not by fluid.
+    pub type_id: u16,
+    pub motion_scale: f64,
+    pub can_push: bool,
+    pub can_swim: bool,
+    pub can_extinguish: bool,
+    pub fall_distance_modifier: f32,
+}
+
+/// The client's answers about modded fluids, from its packages.
+pub struct ModdedFluids {
+    /// The fluid a modded state holds, a waterlogged one's water included.
+    pub state: fn(BlockState) -> FluidState,
+    /// By [`FluidKind::Modded`]'s id.
+    pub facts: fn(u16) -> Option<ModdedFluid>,
+}
+
+pub static MODDED_FLUIDS: std::sync::OnceLock<ModdedFluids> = std::sync::OnceLock::new();
+
+impl FluidKind {
+    pub fn modded(self) -> Option<ModdedFluid> {
+        match self {
+            Self::Modded(id) => (MODDED_FLUIDS.get()?.facts)(id),
+            _ => None,
+        }
+    }
+}
+
 impl FluidState {
     pub fn new_source_block(kind: FluidKind, falling: bool) -> Self {
         Self {
@@ -53,6 +88,12 @@ impl Default for FluidState {
 
 impl From<BlockState> for FluidState {
     fn from(state: BlockState) -> Self {
+        if !state.is_vanilla() {
+            return MODDED_FLUIDS
+                .get()
+                .map(|m| (m.state)(state))
+                .unwrap_or_default();
+        }
 
         if state
             .property::<crate::properties::Waterlogged>()
@@ -108,7 +149,8 @@ pub fn to_or_from_legacy_fluid_level(level: u8) -> u8 {
 impl From<FluidState> for BlockState {
     fn from(state: FluidState) -> Self {
         match state.kind {
-            FluidKind::Empty => BlockState::AIR,
+            // A mod's fluid block isn't known here; the server sends it.
+            FluidKind::Empty | FluidKind::Modded(_) => BlockState::AIR,
             FluidKind::Water => BlockState::from(crate::blocks::Water {
                 level: crate::properties::WaterLevel::from(state.amount as BlockStateIntegerRepr),
             }),

@@ -19,7 +19,7 @@ use azalea_physics::{
         entity_collisions::{AabbQuery, CollidableEntityQuery, update_last_bounding_box},
         world_collisions::PowderSnowCollision,
     },
-    fluids::{is_eye_in_fluid, player_eye_height},
+    fluids::{can_start_swimming, is_eye_in_fluid, player_eye_height},
     travel::{no_collision, travel},
 };
 use azalea_protocol::{
@@ -375,14 +375,20 @@ pub fn local_player_ai_step(
         let trying_to_sprint = physics_state.trying_to_sprint;
 
         let is_in_water = physics.is_in_water();
+        let eye_y = position.y + player_eye_height(is_swimming, **crouching);
         let is_underwater = is_in_water
             && is_eye_in_fluid(
                 FluidKind::Water,
-                position.y + player_eye_height(is_swimming, **crouching),
+                eye_y,
                 *position,
                 &world,
             );
-        let is_in_shallow_water = is_in_water && !is_underwater;
+        // NeoForge's `LocalPlayer.aiStep`: a modded fluid to swim in counts
+        // as water.
+        let in_swimmable = physics.is_in_swimmable_modded_fluid();
+        let can_start_swimming = in_swimmable && can_start_swimming(eye_y, *position, &world);
+        let is_in_shallow_water =
+            is_in_water && !is_underwater || in_swimmable && !can_start_swimming;
         let is_fall_flying = false;
         let is_passenger = false;
         let vehicle_can_sprint = false;
@@ -407,7 +413,7 @@ pub fn local_player_ai_step(
             && is_sprinting_possible(abilities.flying)
             && !using_item
             && (!is_fall_flying || is_underwater)
-            && (!is_moving_slowly(&crouching) || is_underwater);
+            && (!is_moving_slowly(&crouching) || is_underwater || can_start_swimming);
         if trying_to_sprint && can_start_sprinting {
             set_sprinting(true, &mut sprinting, &mut attributes);
         }
@@ -415,7 +421,7 @@ pub fn local_player_ai_step(
         if **sprinting {
             let should_stop_sprinting = if is_swimming {
                 !is_sprinting_possible(true)
-                    || !is_in_water
+                    || !(is_in_water || in_swimmable)
                     || (!has_forward_impulse
                         && !physics.on_ground()
                         && !last_sent_input.is_some_and(|i| i.0.shift))

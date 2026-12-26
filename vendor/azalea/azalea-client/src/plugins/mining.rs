@@ -1,8 +1,8 @@
-use azalea_block::{BlockState, BlockTrait, fluid_state::FluidState};
+use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::{direction::Direction, game_type::GameMode, position::BlockPos, tick::GameTick};
 use azalea_entity::{
     ActiveEffects, Attributes, FluidOnEyes, Physics, PlayerAbilities, Position,
-    inventory::Inventory, mining::get_mine_progress,
+    inventory::Inventory, mining::get_mine_progress_of,
 };
 use azalea_inventory::ItemStack;
 use azalea_physics::{PhysicsSystems, collision::BlockWithShape};
@@ -170,9 +170,8 @@ pub fn breaks_instantly(
     if state.outline_shape(pos).is_empty() {
         return false;
     }
-    let block = Box::<dyn BlockTrait>::from(state);
-    get_mine_progress(
-        block.as_ref(),
+    get_mine_progress_of(
+        state,
         held,
         fluid_on_eyes,
         physics,
@@ -420,13 +419,11 @@ pub fn handle_mining_queued(
                 });
             }
 
-            let block = Box::<dyn BlockTrait>::from(target_block_state);
-
             let held_item = inventory.held_item();
 
             if block_is_solid
-                && get_mine_progress(
-                    block.as_ref(),
+                && get_mine_progress_of(
+                    target_block_state,
                     held_item,
                     fluid_on_eyes,
                     physics,
@@ -726,9 +723,8 @@ pub fn continue_mining_block(
                 commands.entity(entity).remove::<Mining>();
                 continue;
             }
-            let block = Box::<dyn BlockTrait>::from(target_block_state);
-            **mine_progress += get_mine_progress(
-                block.as_ref(),
+            **mine_progress += get_mine_progress_of(
+                target_block_state,
                 current_mining_item,
                 fluid_on_eyes,
                 physics,

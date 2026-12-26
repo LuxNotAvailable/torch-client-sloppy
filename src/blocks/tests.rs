@@ -1004,3 +1004,39 @@ fn sprite_keys_are_stems_for_vanilla_and_ids_for_mods() {
     .unwrap();
     assert_eq!(def.models().next().unwrap().model, "block/stone");
 }
+
+#[test]
+fn face_data_packs_beside_the_tint_index() {
+    use crate::items::model::{FaceData, parse_elements};
+    atlas_once();
+    let bake = |tint: i32, data: &str| {
+        let json = format!(
+            r##"[{{"from": [0,0,0], "to": [16,16,16], "faces": {{"up":
+                {{"texture": "#t", "tintindex": {tint} {data}}}}}}}]"##
+        );
+        let model = Resolved {
+            textures: [("t".to_string(), "block/stone".to_string())].into(),
+            elements: parse_elements(&Json::parse(&json).unwrap()),
+            ..Resolved::default()
+        };
+        bake_resolved(&model, Rot::default(), 16).quads[0].clone()
+    };
+    for tint in [-1, 0, 3] {
+        // Without data the index is stored bare, as vanilla's always is.
+        let plain = bake(tint, "");
+        assert_eq!((plain.tint, plain.data()), (i64::from(tint), None));
+        let lit = bake(
+            tint,
+            r#", "neoforge_data": {"block_light": 15, "sky_light": 9,
+                "color": "80123456", "ambient_occlusion": false}"#,
+        );
+        assert_eq!(lit.tint >= 0, tint >= 0);
+        let want = FaceData {
+            color: 0x8012_3456,
+            block_light: 15,
+            sky_light: 9,
+            ambient_occlusion: false,
+        };
+        assert_eq!(lit.data(), Some(want));
+    }
+}

@@ -7,7 +7,7 @@
 //! The table changes with the server: [`generation`] counts the changes, so
 //! caches indexed by state id can drop their modded rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -57,6 +57,8 @@ pub struct Fact {
     pub render: Render,
     pub destroy_time: f32,
     pub needs_tool: bool,
+    /// Placing puts a block in its place (`canBeReplaced`).
+    pub replaceable: bool,
     pub friction: f32,
     /// Its block's speed factor (soul sand 0.4) and jump factor (honey 0.5).
     pub speed_factor: f32,
@@ -68,18 +70,22 @@ pub struct Fact {
     pub fluid: Option<FluidFact>,
 }
 
-/// A state's fluid: its type (`create:honey`, `minecraft:water`) and
-/// amount (1 to 8; 8 for a source).
+/// A state's fluid: its type (`create:honey`, `minecraft:water`), amount
+/// (1 to 8; 8 for a source) and whether it falls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FluidFact {
     pub kind: &'static str,
     pub amount: u8,
+    pub falling: bool,
 }
 
 fn parse_fluid(v: &Value) -> Option<FluidFact> {
+    let amount = v["amount"].as_u64().unwrap_or(8).clamp(1, 8) as u8;
     Some(FluidFact {
         kind: intern(v["type"].as_str()?),
-        amount: v["amount"].as_u64().unwrap_or(8).clamp(1, 8) as u8,
+        amount,
+        // `LiquidBlock`: a full state that's no source is the falling one.
+        falling: amount == 8 && v["source"].as_bool() == Some(false),
     })
 }
 
@@ -239,6 +245,7 @@ impl Dump {
                     },
                     destroy_time: f["destroy_time"].as_f64().unwrap_or(1.0) as f32,
                     needs_tool: f["needs_tool"].as_bool().unwrap_or(false),
+                    replaceable: f["replaceable"].as_bool().unwrap_or(false),
                     friction,
                     speed_factor,
                     jump_factor,
@@ -624,6 +631,7 @@ fn network_of(local: u16, hooked: bool) -> u32 {
 
 /// Gives azalea the compact ids; before any chunk is read.
 pub fn install_ids() {
+    super::modded_fluids::install();
     let _ = azalea::block::block_state::MODDED_IDS.set(azalea::block::block_state::ModdedIds {
         to_local,
         to_network,
@@ -667,6 +675,28 @@ pub fn load_packages(packages: &[(String, String)]) {
     }
     *DUMP.write() = Some(Arc::new(merged));
     super::modded_fluids::clear();
+}
+
+/// Blocks their mods' client code puts on the translucent layer
+/// (`client.json`'s `render_types`).
+static TRANSLUCENT: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+
+pub fn set_translucent(blocks: HashSet<String>) {
+    *TRANSLUCENT.write() = Some(blocks);
+}
+
+pub fn translucent(name: &str) -> bool {
+    TRANSLUCENT
+        .read()
+        .as_ref()
+        .is_some_and(|b| b.contains(name))
+}
+
+/// A block's block entity type, by the packages' dumps.
+pub fn block_entity_of(block: &str) -> Option<&'static str> {
+    let dump = DUMP.read();
+    let rows = dump.as_ref()?.blocks.get(block)?;
+    rows.iter().find_map(|row| row.block_entity)
 }
 
 /// Every modded fluid type the packages' states hold (`create:honey`).
@@ -726,8 +756,12 @@ pub fn on_block_sync(wire_blocks: &HashMap<u32, String>, protocol: i32) {
     }
 }
 
+/// Tests elsewhere that install a table hold this too.
 #[cfg(test)]
-mod tests {
+pub(crate) use tests::IDS_TEST;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     /// One mod's package: a block with an axis and a flag.
@@ -786,7 +820,7 @@ mod tests {
     }
 
     /// Tests that reset or fill the shared ids.
-    static IDS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static IDS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn a_modded_id_of_any_size_gets_a_compact_one_both_ways() {

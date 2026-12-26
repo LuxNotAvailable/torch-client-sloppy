@@ -110,6 +110,7 @@ struct VertexOut {
     float2 accum;
     float3 world;
     nointerpolation uint instance;
+    nointerpolation float2 glow;
 };
 
 static const float LIGHT_POWER = 0.6;
@@ -134,6 +135,7 @@ VertexOut entity_vertex(uint vertex: SV_VulkanVertexID, uint instance: SV_Vulkan
     float2 uv = asfloat(pool.Load2(v + 24));
     float4 color = asfloat(pool.Load4(v + 32));
     uint part = pool.Load(v + 48);
+    float2 glow = glow_levels(normal);
 
     uint mesh = instances.Load(at + I_MESH);
     bool rigged = buffer_ro(pc.ids.y).Load(mesh * 16 + 12) != 0;
@@ -165,6 +167,7 @@ VertexOut entity_vertex(uint vertex: SV_VulkanVertexID, uint instance: SV_Vulkan
     out.uv = uv + float2(0, asfloat(instances.Load(at + I_SWITCHES + 4)));
     out.world = world_position.xyz;
     out.instance = instance;
+    out.glow = glow;
     uint mode = instances.Load(at + I_MODE);
     if (mode == MODE_CARDINAL) {
         float3 l0 = asfloat(instances.Load3(at + I_LIGHT0));
@@ -232,7 +235,7 @@ float4 entity_shade(VertexOut in, bool front, bool blend) {
         // The light at the instance's levels from the lightmap, or full
         // bright for entities drawn outside the world.
         if (switches.x > 0.5) {
-            color.rgb *= lightmap_texel(buffer_at(pc.more.x), asfloat(instances.Load2(at + I_LEVELS)));
+            color.rgb *= lightmap_texel(buffer_at(pc.more.x), max(asfloat(instances.Load2(at + I_LEVELS)), in.glow));
         }
     }
     if (switches.w > 0.0 && pc.more.z != NO_TEXTURE) {

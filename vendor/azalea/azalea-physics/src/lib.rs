@@ -151,12 +151,19 @@ pub fn ai_step(
             physics.z_acceleration *= 0.98;
         }
 
-        if client_movement.trying_to_crouch && physics.is_in_water() {
+        // NeoForge's `getMaxHeightFluidType`.
+        let modded = physics.deepest_modded_fluid();
+
+        if client_movement.trying_to_crouch
+            && (physics.is_in_water() || modded.is_some_and(|(f, _)| f.can_swim))
+        {
             go_down_in_water(&mut physics);
         }
 
         if jumping == Some(&Jumping(true)) {
-            let fluid_height = if physics.is_in_lava() {
+            let fluid_height = if let Some((_, height)) = modded {
+                height
+            } else if physics.is_in_lava() {
                 physics.lava_fluid_height
             } else if physics.is_in_water() {
                 physics.water_fluid_height
@@ -171,7 +178,11 @@ pub fn ai_step(
                 if !physics.is_in_lava()
                     || physics.on_ground() && fluid_height <= fluid_jump_threshold
                 {
-                    if (physics.on_ground() || in_water && fluid_height <= fluid_jump_threshold)
+                    if modded.is_some()
+                        && !(physics.on_ground() && fluid_height <= fluid_jump_threshold)
+                    {
+                        jump_in_liquid(&mut physics);
+                    } else if (physics.on_ground() || in_water && fluid_height <= fluid_jump_threshold)
                         && physics.no_jump_delay == 0
                     {
                         jump_from_ground(

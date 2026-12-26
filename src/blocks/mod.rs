@@ -179,6 +179,25 @@ fn mod_sprites_of(
     out.into_iter().collect()
 }
 
+/// Whether a model or a parent names its render type itself (NeoForge).
+fn names_render_type(assets: &crate::items::model::Assets, model: &str) -> bool {
+    let mut current = crate::items::model::strip_namespace(model).to_owned();
+    // Bounded: a pack's parents can loop.
+    for _ in 0..32 {
+        let Some(json) = assets.json(&format!("models/{current}.json")) else {
+            return false;
+        };
+        if json.get("render_type").is_some() {
+            return true;
+        }
+        let Some(parent) = json.get("parent").and_then(|p| p.as_str()) else {
+            return false;
+        };
+        current = crate::items::model::strip_namespace(parent).to_owned();
+    }
+    false
+}
+
 pub fn registry() -> &'static Blocks {
     REGISTRY.get_or_init(Blocks::load)
 }
@@ -254,8 +273,15 @@ impl Blocks {
             return BakedBlock::default();
         };
         let mut out = BakedBlock::default();
+        let coded_translucent = modded::translucent(name);
         for slot in def.select(props) {
             let part = bake::bake_slot(slot, |r| self.model(r));
+            // NeoForge: a model's own `render_type` wins over the code's.
+            out.translucent |= coded_translucent
+                && slot
+                    .choices
+                    .iter()
+                    .any(|m| !names_render_type(crate::items::model::shared(), &m.model));
             out.is_solid |= part.choices.iter().all(|m| m.occludes);
             out.full_cube |= part.choices.iter().all(|m| m.full_cube);
             out.ambient_occlusion &= part.choices.iter().all(|m| m.ambient_occlusion);
@@ -301,5 +327,30 @@ impl Blocks {
             self.missing_defs.load(Ordering::Relaxed),
             self.missing_textures.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod render_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_s_own_render_type_is_found_through_its_parents() {
+        let root = std::env::temp_dir().join(format!("torch-own-layer-{}", std::process::id()));
+        let models = root.join("models").join("block");
+        std::fs::create_dir_all(&models).unwrap();
+        for (name, text) in [
+            ("base", r#"{"render_type": "cutout"}"#),
+            ("named", r#"{"parent": "minecraft:block/base"}"#),
+            ("plain", r#"{"parent": "block/gone"}"#),
+            ("loops", r#"{"parent": "block/loops"}"#),
+        ] {
+            std::fs::write(models.join(format!("{name}.json")), text).unwrap();
+        }
+        let assets = crate::items::model::Assets::new(&root);
+        assert!(names_render_type(&assets, "block/named"));
+        assert!(!names_render_type(&assets, "minecraft:block/plain"));
+        assert!(!names_render_type(&assets, "block/loops"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

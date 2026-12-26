@@ -188,7 +188,8 @@ fn effects(event: &LevelEventEmit, ctx: &mut Emitter) {
                 let drip = match fluid.kind {
                     azalea::block::fluid_state::FluidKind::Water => P::DrippingDripstoneWater,
                     azalea::block::fluid_state::FluidKind::Lava => P::DrippingDripstoneLava,
-                    azalea::block::fluid_state::FluidKind::Empty => break,
+                    azalea::block::fluid_state::FluidKind::Empty
+                    | azalea::block::fluid_state::FluidKind::Modded(_) => break,
                 };
                 ctx.emit(&drip, rel(cell, [0.5, 0.25, 0.5]), Vec3::ZERO, false);
                 break;

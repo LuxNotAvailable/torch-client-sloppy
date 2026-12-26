@@ -1,12 +1,13 @@
 use azalea_block::{
     BlockState,
-    fluid_state::{FluidKind, FluidState},
+    fluid_state::{FluidKind, FluidState, ModdedFluid},
 };
 use azalea_core::{
+    aabb::Aabb,
     direction::Direction,
     position::{BlockPos, Vec3},
 };
-use azalea_entity::{HasClientLoaded, LocalEntity, Physics, Position, metadata::{Sprinting, Swimming}};
+use azalea_entity::{HasClientLoaded, LocalEntity, Physics, PlayerAbilities, Position, metadata::{Sprinting, Swimming}};
 use azalea_registry::builtin::BlockKind;
 use azalea_world::{World, WorldName, Worlds};
 use bevy_ecs::prelude::*;
@@ -32,12 +33,12 @@ use crate::collision::legacy_blocks_motion;
 #[allow(clippy::type_complexity)]
 pub fn update_in_water_state_and_do_fluid_pushing(
     mut query: Query<
-        (&mut Physics, &Position, &WorldName),
+        (&mut Physics, &Position, &WorldName, Option<&PlayerAbilities>),
         (With<LocalEntity>, With<HasClientLoaded>),
     >,
     worlds: Res<Worlds>,
 ) {
-    for (mut physics, position, world_name) in &mut query {
+    for (mut physics, position, world_name, abilities) in &mut query {
         let Some(world_lock) = worlds.get(world_name) else {
             continue;
         };
@@ -67,8 +68,131 @@ pub fn update_in_water_state_and_do_fluid_pushing(
             FluidKind::Lava,
             lava_push_factor,
         );
+
+        physics.modded_fluid_heights.clear();
+        // `isAffectedByFluids`, `isPushedByFluid`: not while flying.
+        if !abilities.is_some_and(|a| a.flying) {
+            let bounding_box = physics.bounding_box;
+            touch_modded_fluids(&mut physics, &world, bounding_box);
+            fall_into_modded_fluids(&mut physics);
+        }
     }
 }
+
+/// NeoForge's `Entity.updateFluidHeightAndDoFluidPushing` for the modded
+/// types: each type's height, and its flow's push.
+pub(crate) fn touch_modded_fluids(physics: &mut Physics, world: &World, bounding_box: Aabb) {
+    struct Touched {
+        fluid: ModdedFluid,
+        height: f64,
+        flow: Vec3,
+        blocks: u32,
+    }
+    let aabb = bounding_box.deflate_all(0.001);
+    let min = aabb.min.to_block_pos_floor();
+    let max = aabb.max.to_block_pos_ceil();
+    let mut touched: Vec<Touched> = Vec::new();
+    for x in min.x..max.x {
+        for y in min.y..max.y {
+            for z in min.z..max.z {
+                let pos = BlockPos::new(x, y, z);
+                let Some(state) = world.get_fluid_state(pos) else {
+                    continue;
+                };
+                let Some(fluid) = state.kind.modded() else {
+                    continue;
+                };
+                let top = f64::from(y as f32 + height_in(&state, world, pos));
+                if top < aabb.min.y {
+                    continue;
+                }
+                let at = touched
+                    .iter()
+                    .position(|t| t.fluid.type_id == fluid.type_id)
+                    .unwrap_or_else(|| {
+                        touched.push(Touched {
+                            fluid,
+                            height: 0.,
+                            flow: Vec3::ZERO,
+                            blocks: 0,
+                        });
+                        touched.len() - 1
+                    });
+                let t = &mut touched[at];
+                t.height = t.height.max(top - aabb.min.y);
+                if fluid.can_push {
+                    let mut flow = get_fluid_flow(&state, world, pos);
+                    if t.height < 0.4 {
+                        flow *= t.height;
+                    }
+                    t.flow += flow;
+                    t.blocks += 1;
+                }
+            }
+        }
+    }
+
+    for t in touched {
+        if t.flow.length() > 0. {
+            let mut push = t.flow * (1. / f64::from(t.blocks)) * t.fluid.motion_scale;
+            if physics.velocity.x.abs() < 0.003
+                && physics.velocity.z.abs() < 0.003
+                && push.length() < 0.0045000000000000005
+            {
+                push = push.normalize() * 0.0045000000000000005;
+            }
+            physics.velocity += push;
+        }
+        let heights = &mut physics.modded_fluid_heights;
+        match heights.iter_mut().find(|(f, _)| f.type_id == t.fluid.type_id) {
+            Some(known) => known.1 = t.height,
+            None => heights.push((t.fluid, t.height)),
+        }
+    }
+}
+
+/// NeoForge's end of `updateInWaterStateAndDoFluidPushing`: the gentlest
+/// fluid touched eases the fall.
+fn fall_into_modded_fluids(physics: &mut Physics) {
+    let Some(modifier) = physics
+        .modded_fluid_heights
+        .iter()
+        .map(|(f, _)| f.fall_distance_modifier)
+        .min_by(f32::total_cmp)
+    else {
+        return;
+    };
+    physics.fall_distance *= f64::from(modifier);
+    if physics.modded_fluid_heights.iter().any(|(f, _)| f.can_extinguish) {
+        physics.clear_fire();
+    }
+}
+
+/// `FluidState.getHeight`: full under more of the same fluid.
+fn height_in(fluid: &FluidState, world: &World, pos: BlockPos) -> f32 {
+    let above = world.get_fluid_state(pos.up(1)).unwrap_or_default();
+    if above.kind == fluid.kind {
+        1.
+    } else {
+        fluid.height()
+    }
+}
+
+/// NeoForge's `canStartSwimming`: the eyes in a fluid to swim in, and the
+/// feet's block one too.
+pub fn can_start_swimming(eye_y: f64, position: Position, world: &World) -> bool {
+    let can_swim = |kind: FluidKind| {
+        kind == FluidKind::Water || kind.modded().is_some_and(|f| f.can_swim)
+    };
+    let eye = BlockPos::from(Vec3::new(position.x, eye_y, position.z));
+    let at_eye = world.get_fluid_state(eye).unwrap_or_default();
+    f64::from(eye.y as f32 + height_in(&at_eye, world, eye)) > eye_y
+        && can_swim(at_eye.kind)
+        && world
+            .get_fluid_state(BlockPos::from(position))
+            .is_some_and(|feet| can_swim(feet.kind))
+}
+
 fn update_in_water_state_and_do_water_current_pushing(
     physics: &mut Physics,
     world: &World,
@@ -163,7 +287,7 @@ fn update_fluid_height_and_do_fluid_pushing(
     match checking_fluid {
         FluidKind::Water => physics.water_fluid_height = min_height_touching,
         FluidKind::Lava => physics.lava_fluid_height = min_height_touching,
-        FluidKind::Empty => panic!("FluidKind::Empty should not be passed to update_fluid_height"),
+        FluidKind::Empty | FluidKind::Modded(_) => panic!("{checking_fluid:?} should not be passed to update_fluid_height"),
     };
 
     touching_fluid
@@ -204,8 +328,9 @@ pub fn update_swimming(
         let eye_y = position.y + player_eye_height(**swimming, false);
         let is_under_water = is_in_water && is_eye_in_fluid(FluidKind::Water, eye_y, *position, &world);
 
+        let in_swimmable = physics.is_in_swimmable_modded_fluid();
         let should_swim = if **swimming {
-            **sprinting && is_in_water
+            **sprinting && (is_in_water || in_swimmable)
         } else {
             let feet_pos = BlockPos::new(
                 position.x.floor() as i32,
@@ -215,7 +340,9 @@ pub fn update_swimming(
             let feet_in_water = world
                 .get_fluid_state(feet_pos)
                 .is_some_and(|f| f.kind == FluidKind::Water);
-            **sprinting && is_under_water && feet_in_water
+            **sprinting
+                && (is_under_water && feet_in_water
+                    || in_swimmable && can_start_swimming(eye_y, *position, &world))
         };
 
         if **swimming != should_swim {

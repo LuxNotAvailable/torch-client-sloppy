@@ -138,13 +138,28 @@ fn wearing_leather_boots(inventory: Option<&Inventory>) -> bool {
 }
 
 pub fn travel_ctx(ctx: &mut MoveCtx) {
-    if ctx.physics.is_in_water() || ctx.physics.is_in_lava() {
-        travel_in_fluid(ctx);
+    let in_modded = feet_in_modded_fluid(ctx);
+    if ctx.physics.is_in_water() || in_modded || ctx.physics.is_in_lava() {
+        travel_in_fluid(ctx, in_modded);
     } else if ctx.fall_flying {
         travel_fall_flying(ctx);
     } else {
         travel_in_air(ctx);
     }
+}
+
+/// NeoForge's `isInFluidType(fluidstate)` in `LivingEntity.travel`: touching
+/// the modded fluid the feet's block holds.
+fn feet_in_modded_fluid(ctx: &MoveCtx) -> bool {
+    ctx.world
+        .get_fluid_state(BlockPos::from(*ctx.position))
+        .and_then(|f| f.kind.modded())
+        .is_some_and(|feet| {
+            ctx.physics
+                .modded_fluid_heights
+                .iter()
+                .any(|(f, height)| f.type_id == feet.type_id && *height > 0.)
+        })
 }
 
 fn travel_fall_flying(ctx: &mut MoveCtx) {
@@ -267,7 +282,9 @@ fn modified_friction(friction: f32, modifier: f64) -> f32 {
     (1.0 - (1.0 - friction) * modifier as f32).clamp(0.0, 1.0)
 }
 
-fn travel_in_fluid(ctx: &mut MoveCtx) {
+/// NeoForge moves in a modded fluid (`in_modded`) as in water.
+fn travel_in_fluid(ctx: &mut MoveCtx, in_modded: bool) {
+    let start = **ctx.position;
     let moving_down = ctx.physics.velocity.y <= 0.;
     let y = ctx.position.y;
     let gravity = effective_gravity(ctx);
@@ -278,7 +295,7 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
         ctx.physics.z_acceleration as f64,
     );
 
-    if ctx.physics.was_touching_water {
+    if ctx.physics.was_touching_water || in_modded {
         let mut water_movement_speed = if *ctx.sprinting { 0.9 } else { 0.8 };
         let mut speed = 0.02;
         let mut water_efficiency_modifier =
@@ -334,6 +351,12 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
     }
 
     let velocity = ctx.physics.velocity;
+    // The box is the tick's first; vanilla's own fluids keep that here.
+    let bounding_box = if in_modded {
+        ctx.physics.bounding_box.move_relative(**ctx.position - start)
+    } else {
+        ctx.physics.bounding_box
+    };
     if ctx.physics.horizontal_collision
         && is_free(
             ctx.world,
@@ -341,7 +364,7 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
             ctx.aabb_query,
             ctx.collidable_entity_query,
             ctx.physics,
-            ctx.physics.bounding_box,
+            bounding_box,
             velocity.up(0.6).down(ctx.position.y).up(y),
         )
     {

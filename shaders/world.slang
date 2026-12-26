@@ -52,6 +52,13 @@ float3 lightmap_texel(RWByteAddressBuffer view, float2 levels_x16) {
     return texture_at(lightmap).Load(int3(cell, 0)).rgb;
 }
 
+// The least light (level x 16) a mesh vertex's face asks for, carried in its
+// normal's length past 1024 (`FaceData::lit_normal`).
+float2 glow_levels(float3 normal) {
+    uint light = uint(max(length(normal) - 1023.5, 0.0));
+    return float2(light & 15, light >> 4) * 16.0;
+}
+
 float fog_ramp(float distance, float start, float end) {
     if (distance <= start) {
         return 0.0;

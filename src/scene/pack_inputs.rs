@@ -176,6 +176,8 @@ pub(crate) fn gather_inputs(
         match crate::util::block_model::eye_fluid_at(eye.x as f64, eye.y as f64, eye.z as f64) {
             Some(crate::util::block_model::EyeFluid::Water) => EyeIn::Water,
             Some(crate::util::block_model::EyeFluid::Lava) => EyeIn::Lava,
+            // Iris knows only vanilla's `FogType`s.
+            Some(crate::util::block_model::EyeFluid::Modded(_)) => EyeIn::Air,
             None if crate::util::block_model::powder_snow_at(
                 camera_at.x as f64,
                 camera_at.y as f64,
