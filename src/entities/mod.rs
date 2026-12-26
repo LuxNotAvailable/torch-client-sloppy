@@ -5,8 +5,10 @@ pub mod attachments;
 pub mod bake;
 pub mod blockmodel;
 pub mod cull;
+pub mod dumped;
 pub mod facts;
 pub mod feed;
+pub mod geckolib;
 pub mod geom;
 pub mod keyframe;
 pub mod modded;
@@ -330,6 +332,8 @@ pub fn display_root(
 pub enum RootHook {
     Plain(fn(&EntityState) -> RootPose),
     Camera(fn(&EntityState, &CameraView) -> RootPose),
+    /// From a package's data.
+    Dumped(std::sync::Arc<dumped::Entity>),
 }
 
 impl RootHook {
@@ -337,6 +341,7 @@ impl RootHook {
         match self {
             RootHook::Plain(f) => f(st),
             RootHook::Camera(f) => f(st, camera),
+            RootHook::Dumped(entity) => entity.root(st),
         }
     }
 }
@@ -350,11 +355,14 @@ pub enum Blend {
 
 pub type TexturePath = std::borrow::Cow<'static, str>;
 
+/// Boxed, as a modded type's (`dumped`) carry their data.
 pub struct ModelGeom {
-    pub layer: fn() -> LayerDef,
-    pub texture: fn(&EntityState) -> TexturePath,
-    pub setup: fn(&BakedModel, &mut [PartState], &EntityState),
+    pub layer: Box<dyn Fn() -> LayerDef + Send + Sync>,
+    pub texture: Box<dyn Fn(&EntityState) -> TexturePath + Send + Sync>,
+    pub setup: ModelSetup,
 }
+
+pub type ModelSetup = Box<dyn Fn(&BakedModel, &mut [PartState], &EntityState) + Send + Sync>;
 
 pub struct ItemGeom {
     pub item: fn(&EntityState) -> TexturePath,
@@ -512,11 +520,35 @@ impl RenderSpec {
         RenderSpec::with_geom(
             name,
             Geom::Model(ModelGeom {
-                layer,
-                texture,
-                setup,
+                layer: Box::new(layer),
+                texture: Box::new(texture),
+                setup: Box::new(setup),
             }),
         )
+    }
+
+    /// A modded type a package describes. The name is leaked: each type
+    /// makes one spec per run.
+    fn dumped(name: &str, entity: std::sync::Arc<dumped::Entity>) -> RenderSpec {
+        let (texture, layer, setup) = (entity.clone(), entity.clone(), entity.clone());
+        let mut spec = RenderSpec::with_geom(
+            Box::leak(format!("dumped:{name}").into_boxed_str()),
+            Geom::Model(ModelGeom {
+                layer: Box::new(move || layer.layer.clone()),
+                texture: Box::new(move |st| texture.texture(st).to_owned().into()),
+                setup: Box::new(move |_, parts, st| setup.pose(parts, st)),
+            }),
+        );
+        spec.root = RootHook::Dumped(entity);
+        spec
+    }
+
+    fn shown(&self, st: &EntityState) -> bool {
+        let model = match &self.root {
+            RootHook::Dumped(entity) => entity.drawn_for(st),
+            _ => true,
+        };
+        model && (self.visible)(st)
     }
 
     pub fn item(
@@ -575,7 +607,7 @@ impl RenderSpec {
         )
     }
 
-    fn with_geom(name: &'static str, geom: Geom) -> RenderSpec {
+    pub(crate) fn with_geom(name: &'static str, geom: Geom) -> RenderSpec {
         RenderSpec {
             name,
             geom,
@@ -680,10 +712,62 @@ struct RiggedSpec {
     bounds: Vec<Option<(Vec3, Vec3)>>,
 }
 
+/// Composed armour stacks kept per cache: one per dye and trim, so a
+/// server can send any number.
+pub(crate) const MAX_STACK_TEXTURES: usize = 256;
+
+/// Entity textures by path. Plain files stay for good; composed stacks
+/// past [`MAX_STACK_TEXTURES`] drop the least recently asked for. A
+/// dropped one lives on while anything still draws with it.
+#[derive(Default)]
+pub(crate) struct TextureCache {
+    map: HashMap<String, Option<Handle<Image>>>,
+    /// Stack paths, least recently asked for first.
+    stacks: std::collections::VecDeque<String>,
+}
+
+impl TextureCache {
+    /// The texture at `path`; `evicted` hears each stack dropped for room.
+    pub(crate) fn get(
+        &mut self,
+        path: &str,
+        images: &mut Assets<Image>,
+        mut evicted: impl FnMut(AssetId<Image>),
+    ) -> Option<Handle<Image>> {
+        let stack = path.starts_with(crate::entities::render::humanoid::armor::STACK_PREFIX);
+        if let Some(cached) = self.map.get(path) {
+            let cached = cached.clone();
+            if stack && let Some(at) = self.stacks.iter().position(|p| p == path) {
+                let p = self.stacks.remove(at).expect("found above");
+                self.stacks.push_back(p);
+            }
+            return cached;
+        }
+        let handle = load_entity_image(path, images);
+        if handle.is_none() {
+            match path.strip_prefix(crate::entities::render::humanoid::armor::STACK_PREFIX) {
+                Some(rest) => warn!("equipment stack would not compose: {rest}"),
+                None => warn!("entity texture not found: textures/{path}.png"),
+            }
+        }
+        self.map.insert(path.to_string(), handle.clone());
+        if stack {
+            self.stacks.push_back(path.to_string());
+            while self.stacks.len() > MAX_STACK_TEXTURES {
+                let old = self.stacks.pop_front().expect("over the cap");
+                if let Some(Some(gone)) = self.map.remove(&old) {
+                    evicted(gone.id());
+                }
+            }
+        }
+        handle
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct EntityAssets {
     specs: Vec<Option<GpuSpec>>,
-    images: HashMap<String, Option<Handle<Image>>>,
+    images: TextureCache,
     block_atlas: Option<Handle<Image>>,
     block_meshes: HashMap<BlockRef, Option<Handle<Mesh>>>,
     built_meshes: HashMap<(usize, String), Handle<Mesh>>,
@@ -766,18 +850,11 @@ impl EntityAssets {
     }
 
     fn image(&mut self, path: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
-        if let Some(cached) = self.images.get(path) {
-            return cached.clone();
-        }
-        let handle = load_entity_image(path, images);
-        if handle.is_none() {
-            match path.strip_prefix(crate::entities::render::humanoid::armor::STACK_PREFIX) {
-                Some(rest) => warn!("equipment stack would not compose: {rest}"),
-                None => warn!("entity texture not found: textures/{path}.png"),
-            }
-        }
-        self.images.insert(path.to_string(), handle.clone());
-        handle
+        let materials = &mut self.materials;
+        // A dropped stack's materials go too, or they would keep it alive.
+        self.images.get(path, images, |gone| {
+            materials.retain(|key, _| key.texture != Some(gone));
+        })
     }
 
     fn material(
@@ -959,6 +1036,18 @@ pub(crate) fn sheet_animation(path: &str) -> Option<SheetAnimation> {
     found
 }
 
+/// A texture's file by its loader name: `entity/pig/pig`, or a mod's
+/// `ns:entity/bug`.
+pub(crate) fn texture_file(path: &str) -> std::path::PathBuf {
+    let root = crate::assets_root();
+    match (path.split_once(':'), root.parent()) {
+        (Some((ns, path)), Some(assets)) => {
+            assets.join(ns).join("textures").join(format!("{path}.png"))
+        }
+        _ => root.join(format!("textures/{path}.png")),
+    }
+}
+
 fn entity_image_usage() -> bevy::asset::RenderAssetUsages {
     use bevy::asset::RenderAssetUsages;
     #[cfg(feature = "vulkan")]
@@ -980,7 +1069,7 @@ pub(crate) fn load_entity_image(path: &str, images: &mut Assets<Image>) -> Optio
         match path.strip_prefix(crate::entities::render::humanoid::armor::STACK_PREFIX) {
             Some(rest) => crate::entities::render::humanoid::armor::stack(rest)?,
             None => {
-                let file = crate::assets_root().join(format!("textures/{path}.png"));
+                let file = texture_file(path);
                 crate::platform::assets::open_image(&file).ok()?.to_rgba8()
             }
         };
@@ -1099,6 +1188,39 @@ fn glow_squid_light(dark_ticks: i32) -> u8 {
         factor * 15.0
     };
     level as u8
+}
+
+#[cfg(test)]
+mod texture_cache_tests {
+    use super::*;
+    use crate::entities::render::humanoid::armor::STACK_PREFIX;
+
+    #[test]
+    fn more_dyes_than_the_cap_stay_bounded_and_a_drawn_one_lives_on() {
+        let mut images = Assets::<Image>::default();
+        let mut cache = TextureCache::default();
+        let mut evicted = Vec::new();
+        let dyed = |i: usize| format!("{STACK_PREFIX}humanoid/leather@{i:06x}");
+
+        // What an entity draws with holds its own handle.
+        let drawn = cache.get(&dyed(0), &mut images, |_| {}).expect("composes");
+        cache.get("zombie/zombie", &mut images, |_| {});
+        for i in 1..MAX_STACK_TEXTURES + 10 {
+            // Asked for again each time: never the least recent.
+            cache.get(&dyed(1), &mut images, |id| evicted.push(id));
+            cache.get(&dyed(i), &mut images, |id| evicted.push(id));
+        }
+        assert_eq!(cache.stacks.len(), MAX_STACK_TEXTURES);
+        assert_eq!(cache.map.len(), MAX_STACK_TEXTURES + 1, "plain files stay");
+        assert!(cache.map.contains_key("zombie/zombie"));
+        assert!(cache.map.contains_key(&dyed(1)));
+        assert_eq!(evicted.len(), 10);
+
+        // Dropped from the cache, but alive while it is drawn.
+        assert!(evicted.contains(&drawn.id()));
+        assert!(drawn.is_strong());
+        assert!(images.get(&drawn).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -1299,9 +1421,12 @@ struct LayerRig {
     states: Vec<PartState>,
 }
 
+/// What an entity's rig was built for; another under its id starts over.
+/// Last, a modded type's spec.
+type RigKey = (EntityKind, Option<Carried>, Option<usize>);
+
 struct EntityRig {
-    kind: EntityKind,
-    carried: Option<Carried>,
+    key: RigKey,
     layers: Vec<Option<LayerRig>>,
 }
 
@@ -1334,6 +1459,8 @@ impl Plugin for EntityPlugin {
             .init_resource::<CarriedEntities>()
             .init_resource::<crate::scene::maps::MapTextures>()
             .insert_resource(Registry::build())
+            // Here the packages are mounted, on a first run's download too.
+            .add_systems(OnEnter(crate::app::AppState::InGame), add_dumped)
             .add_systems(
                 Update,
                 (
@@ -1345,6 +1472,34 @@ impl Plugin for EntityPlugin {
                     .run_if(in_state(crate::app::AppState::InGame)),
             );
     }
+}
+
+fn add_dumped(mut registry: ResMut<Registry>) {
+    for (name, entity) in dumped::take_drawable() {
+        registry.add_modded(name.clone(), || {
+            let models = std::iter::once(&entity).chain(entity.models());
+            models
+                .map(|model| RenderSpec::dumped(&name, model.clone()))
+                .collect()
+        });
+    }
+}
+
+/// The specs of each modded entity `client.json` draws, by entity id.
+fn dumped_specs(registry: &Registry) -> HashMap<i32, &[usize]> {
+    if !registry.has_modded() {
+        return HashMap::new();
+    }
+    crate::client::tracking::modded_entity_types()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(id, raw)| {
+            let name = crate::protocol::modded_entity(*raw)?;
+            let taken = modded::drawn_before_dumped(name);
+            Some((*id, registry.specs_for_modded(name, taken)?))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1386,7 +1541,7 @@ fn sync_entities(
     (mut variant_tick, _frame, mut seen, mut idx, mut gpu_rigs_were): (
         Local<u32>,
         Local<Vec<EntityState>>,
-        Local<HashMap<i32, (EntityKind, Option<Carried>)>>,
+        Local<HashMap<i32, RigKey>>,
         Local<Vec<usize>>,
         Local<Option<bool>>,
     ),
@@ -1430,14 +1585,19 @@ fn sync_entities(
         idx.iter().map(|&i| &all[i]).collect()
     };
 
+    let dumped = dumped_specs(&registry);
+    let key_of = |st: &EntityState| -> RigKey {
+        let modded = dumped.get(&st.id).and_then(|specs| specs.first().copied());
+        (st.kind, st.carrier.and_then(|c| c.specs), modded)
+    };
     let seen = &mut *seen;
     seen.clear();
     seen.reserve(frame.len());
     for st in frame.iter().copied().chain(&carried.0) {
-        seen.insert(st.id, (st.kind, st.carrier.and_then(|c| c.specs)));
+        seen.insert(st.id, key_of(st));
     }
     rigs.live.retain(|id, rig| {
-        let keep = seen.get(id) == Some(&(rig.kind, rig.carried));
+        let keep = seen.get(id) == Some(&rig.key);
         if !keep {
             despawn_rig(&mut commands, &mut rig_parts, rig);
         }
@@ -1455,7 +1615,10 @@ fn sync_entities(
     let mut cull_boxes = Vec::new();
     let scale = view_scale(&crate::gui::current_options());
     for st in frame.iter().copied().chain(&carried.0) {
-        let spec_ids = registry.specs_for_state(st);
+        let spec_ids = match dumped.get(&st.id) {
+            Some(specs) => specs,
+            None => registry.specs_for_state(st),
+        };
         if spec_ids.is_empty() {
             continue;
         }
@@ -1487,15 +1650,14 @@ fn sync_entities(
         };
 
         let rig = rigs.live.entry(st.id).or_insert_with(|| EntityRig {
-            kind: st.kind,
-            carried: st.carrier.and_then(|c| c.specs),
+            key: key_of(st),
             layers: spec_ids.iter().map(|_| None).collect(),
         });
 
         for (slot, &idx) in rig.layers.iter_mut().zip(spec_ids) {
             let spec = &registry.specs[idx];
             let show =
-                in_range && (!st.is_invisible || !spec.respects_invisibility) && (spec.visible)(st);
+                in_range && (!st.is_invisible || !spec.respects_invisibility) && spec.shown(st);
             if slot.is_none() {
                 if !show {
                     continue;

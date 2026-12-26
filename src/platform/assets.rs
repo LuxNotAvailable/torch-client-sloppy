@@ -7,7 +7,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Option<Cow<'static, [u8]>> {
     if let Some(bytes) = pack_key(path).and_then(|key| archive::PACKS.get(&key)) {
         return Some(Cow::Borrowed(bytes));
     }
-    read_base(path)
+    read_base(path).or_else(|| super::moved::read(path))
 }
 
 fn read_base(path: &Path) -> Option<Cow<'static, [u8]>> {
@@ -89,12 +89,14 @@ fn read_dir_base(dir: &Path) -> Vec<PathBuf> {
 
 pub(crate) fn open_image(path: impl AsRef<Path>) -> Result<image::DynamicImage, image::ImageError> {
     let path = path.as_ref();
-    let bytes = read(path).ok_or_else(|| {
-        image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} is not in the assets", path.display()),
-        ))
-    })?;
+    let Some(bytes) = read(path) else {
+        return super::moved::redrawn(path).map(Into::into).ok_or_else(|| {
+            image::ImageError::IoError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is not in the assets", path.display()),
+            ))
+        });
+    };
     image::load_from_memory(&bytes)
 }
 

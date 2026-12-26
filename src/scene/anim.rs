@@ -144,6 +144,8 @@ pub struct Armor {
     pub worn: [Option<&'static str>; 4],
     pub glint: u8,
     pub trims: [Option<crate::entities::render::humanoid::armor::Trim>; 4],
+    /// Each slot's own `dyed_color`.
+    pub dyes: [Option<u32>; 4],
 }
 
 impl Armor {

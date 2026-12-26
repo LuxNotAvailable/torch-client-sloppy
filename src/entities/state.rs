@@ -181,6 +181,8 @@ pub struct ExtrasEquipment {
     /// [`glint_bit`] flags for enchanted armour.
     pub armor_glint: u8,
     pub armor_trims: [Option<crate::entities::render::humanoid::armor::Trim>; 4],
+    /// Each armour slot's own `dyed_color`.
+    pub armor_dyes: [Option<u32>; 4],
     pub left_handed: bool,
 }
 
@@ -197,6 +199,7 @@ impl Default for ExtrasEquipment {
             body_block: None,
             armor_glint: 0,
             armor_trims: [None; 4],
+            armor_dyes: [None; 4],
             left_handed: false,
         }
     }
@@ -256,6 +259,8 @@ pub struct ExtrasLook {
     pub wool_color: u8,
     pub variant: Option<String>,
     pub variant_id: i32,
+    /// A modded entity's texture (`dumped::Entity::look`).
+    pub modded: usize,
     pub color: u8,
     pub villager_kind: Option<&'static str>,
     pub villager_profession: Option<&'static str>,
@@ -270,6 +275,7 @@ impl Default for ExtrasLook {
             wool_color: 0,
             variant: None,
             variant_id: 0,
+            modded: 0,
             color: 16,
             villager_kind: None,
             villager_profession: None,

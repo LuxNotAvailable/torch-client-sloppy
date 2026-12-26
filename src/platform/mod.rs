@@ -13,6 +13,7 @@ pub(crate) mod http;
 pub(crate) mod keyboard;
 #[cfg(target_os = "android")]
 pub(crate) mod logcat;
+mod moved;
 pub(crate) mod notify;
 pub(crate) mod screenshot;
 pub(crate) mod storage;

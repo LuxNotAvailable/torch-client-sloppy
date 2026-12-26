@@ -817,17 +817,19 @@ fn collect_nametags(
     tags: &mut Vec<crate::gui::hud::NameTag>,
 ) {
     for anim in entities {
-        // A modded entity: its registry name over the placeholder box
-        // (`overlays::boxed_placeholder`), always shown.
-        if let Some(name) = modded.get(&anim.id) {
-            // Drawn by a plugin: no placeholder, so no debug tag either.
-            if crate::modapi::draws_entity(name) {
-                continue;
-            }
-            let pos = anim.position(partial);
-            let height = crate::entities::modded::size(name.as_str())
+        let modded = modded.get(&anim.id);
+        let modded_height = modded.map(|name| {
+            crate::entities::modded::size(name)
                 .unwrap_or(crate::entities::modded::FALLBACK)
-                .height;
+                .height
+        });
+        // An undrawn modded entity: its registry name over the placeholder
+        // box (`overlays::boxed_placeholder`), always shown. A drawn one
+        // follows vanilla's rules below.
+        if let (Some(name), Some(height)) = (modded, modded_height)
+            && !crate::entities::modded::drawn(name)
+        {
+            let pos = anim.position(partial);
             let world = Vec3::new(pos[0], pos[1] + height + 0.5, pos[2]);
             let spans = [crate::text::Span {
                 text: name.clone(),
@@ -847,7 +849,8 @@ fn collect_nametags(
             continue;
         }
         let pos = anim.position(partial);
-        let height = name_tag_height(anim.kind, anim.bounding_box_height(), extras.is_baby);
+        let height = modded_height.unwrap_or_else(|| anim.bounding_box_height());
+        let height = name_tag_height(anim.kind, height, extras.is_baby);
         let world = Vec3::new(pos[0], pos[1] + height + 0.5, pos[2]);
         tags.extend(projector.project(&extras.nametag.name_spans, &[], world, NAME_TAG_RANGE));
     }
@@ -2195,6 +2198,7 @@ pub fn run(
     })
     .add_plugins(crate::blockentities::BlockEntityPlugin)
     .add_plugins(crate::modapi::plugin)
+    .add_plugins(crate::entities::geckolib::plugin)
     .add_plugins(crate::scene::player_model::PlayerModelPlugin)
     .add_plugins(crate::scene::hand::HandPlugin)
     .add_plugins(crate::scene::panorama::PanoramaPlugin)

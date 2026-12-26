@@ -1206,6 +1206,23 @@ impl EntityScene {
         }
         let full = || SetupError("the bindless set is full".to_owned());
         for (index, w, h, rgba) in frame_data.textures {
+            // A reused index (its image long freed) keeps its image: same
+            // size by the registry's rule, rewritten in place.
+            let reused = live
+                .textures
+                .get(index as usize)
+                .copied()
+                .flatten()
+                .and_then(|(bindless_index, _)| {
+                    self.textures.iter().position(|t| t.1 == bindless_index)
+                })
+                .filter(|&k| self.texture_sizes[k] == (w, h));
+            if let Some(k) = reused {
+                // Twice in one upload (frames piled up): only the newest.
+                live.images.retain(|i| i.0 != k);
+                live.images.push((k, w, h, rgba));
+                continue;
+            }
             let image = memory.image_with_raw(
                 ctx,
                 "entity texture",

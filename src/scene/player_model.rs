@@ -6,9 +6,9 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
-use crate::entities::geom;
 use crate::entities::models::humanoid::armor as armor_mesh;
 use crate::entities::render::humanoid::armor as armor_tex;
+use crate::entities::{geckolib, geom};
 use crate::entities::{refresh_params, refresh_texture};
 use crate::items::mesh::Transform as ItemTransform;
 use crate::items::model::DisplayContext;
@@ -885,6 +885,9 @@ const CHEST_SLOT: usize = 1;
 
 const ARMOR_SLOT_NAMES: [&str; 4] = ["helmet", "chestplate", "leggings", "boots"];
 
+/// The rig parts (`ARMOR_PARTS` indices) each slot's GeckoLib bones follow.
+const GEO_PARTS: [&[usize]; 4] = [&[0], &[1, 2, 3], &[4, 5], &[4, 5]];
+
 struct ArmorMesh {
     part: usize,
     mesh: Handle<Mesh>,
@@ -917,24 +920,26 @@ fn bake_armor(layer: geom::LayerDef, meshes: &mut Assets<Mesh>) -> Vec<ArmorMesh
     out
 }
 
-fn armor_texture(slot: usize, item: &str, trim: Option<armor_tex::Trim>) -> String {
-    armor_tex::armor_slot_texture(slot, Some(item), trim)
+fn armor_texture(
+    slot: usize,
+    item: &str,
+    trim: Option<armor_tex::Trim>,
+    dye: Option<u32>,
+) -> String {
+    armor_tex::armor_slot_texture(slot, Some(item), trim, dye)
 }
 
+/// GeckoLib armour meshes by (package generation, slot, item): its
+/// texture and `(rig part, mesh)`s; `None` when it can't be drawn.
+type GeoArmor = HashMap<(u32, usize, &'static str), Option<(String, Vec<(usize, Handle<Mesh>)>)>>;
+
 #[derive(Resource, Default)]
-struct ArmorTextures(HashMap<String, Option<Handle<Image>>>);
+struct ArmorTextures(crate::entities::TextureCache, GeoArmor);
 
 impl ArmorTextures {
+    /// Each slot's material holds its own handle, so nothing else to drop.
     fn get(&mut self, path: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
-        if let Some(cached) = self.0.get(path) {
-            return cached.clone();
-        }
-        let handle = crate::entities::load_entity_image(path, images);
-        if handle.is_none() {
-            eprintln!("player_model: armour texture {path} could not be read");
-        }
-        self.0.insert(path.to_string(), handle.clone());
-        handle
+        self.0.get(path, images, |_| {})
     }
 }
 
@@ -984,9 +989,14 @@ const FIRST_OVERLAY: usize = 6;
 
 struct ArmorSlotRig {
     boxes: Vec<Entity>,
+    /// GeckoLib pieces' nodes, `(rig part, node)`, meshed when worn.
+    geo: Vec<(usize, Entity)>,
+    /// The GeckoLib package generation its pieces were meshed for.
+    generation: u32,
     material: Handle<EntityMaterial>,
     worn: Option<&'static str>,
     trim: Option<armor_tex::Trim>,
+    dye: Option<u32>,
     glint: bool,
 }
 
@@ -1330,9 +1340,29 @@ fn spawn_rig(
                 entity
             })
             .collect(),
+        geo: GEO_PARTS[slot]
+            .iter()
+            .map(|&part| {
+                let entity = commands
+                    .spawn((
+                        Mesh3d(assets.no_item.clone()),
+                        crate::draw::Material3d(armor_materials[slot].clone()),
+                        Transform::default(),
+                        Visibility::Hidden,
+                        RigArmor,
+                        layers.clone(),
+                        Name::new(ARMOR_SLOT_NAMES[slot]),
+                    ))
+                    .id();
+                commands.entity(entities[part]).add_child(entity);
+                (part, entity)
+            })
+            .collect(),
         material: armor_materials[slot].clone(),
+        generation: 0,
         worn: None,
         trim: None,
+        dye: None,
         glint: false,
     });
 
@@ -1452,7 +1482,7 @@ type HeldQuery<'w, 's> = Query<
 type ArmorQuery<'w, 's> = Query<
     'w,
     's,
-    &'static mut Visibility,
+    (&'static mut Visibility, &'static mut Mesh3d),
     (With<RigArmor>, Without<RigRoot>, Without<HeldItemNode>),
 >;
 
@@ -2165,41 +2195,76 @@ fn apply_rig(
     }
 }
 
-fn update_armor(
-    rig: &mut Rig,
-    armor: &Armor,
-    items: &mut ItemCtx,
-    visibility: &mut Query<
-        &mut Visibility,
-        (With<RigArmor>, Without<RigRoot>, Without<HeldItemNode>),
-    >,
-) {
+fn update_armor(rig: &mut Rig, armor: &Armor, items: &mut ItemCtx, nodes: &mut ArmorQuery) {
     for (index, slot) in rig.armor.iter_mut().enumerate() {
-        if slot.worn == armor[index] && slot.trim == armor.trims[index] {
+        let generation = geckolib::generation();
+        if slot.worn == armor[index]
+            && slot.trim == armor.trims[index]
+            && slot.dye == armor.dyes[index]
+            && slot.generation == generation
+        {
             continue;
         }
+        slot.generation = generation;
         slot.worn = armor[index];
         slot.trim = armor.trims[index];
+        slot.dye = armor.dyes[index];
 
-        let texture = match &armor[index] {
-            Some(item) => {
-                let path = armor_texture(index, item, slot.trim);
+        // GeckoLib pieces draw their own bones in place of the vanilla layer.
+        let geo = armor[index]
+            .filter(|item| geckolib::armor::worn(item))
+            .and_then(|item| {
+                let key = (generation, index, item);
+                let meshes = &mut *items.meshes;
+                items
+                    .armor_textures
+                    .1
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let (texture, parts) = geckolib::armor::player_meshes(item, index)?;
+                        let parts = parts
+                            .into_iter()
+                            .filter_map(|(name, mesh)| {
+                                let part = ARMOR_PARTS.iter().find(|p| p.0 == name)?.1;
+                                Some((part, meshes.add(mesh)))
+                            })
+                            .collect();
+                        Some((texture, parts))
+                    })
+                    .clone()
+            });
+        for &(part, entity) in &slot.geo {
+            let mesh = geo.as_ref().and_then(|g| g.1.iter().find(|m| m.0 == part));
+            if let Ok((mut vis, mut mesh3d)) = nodes.get_mut(entity) {
+                match mesh {
+                    Some((_, handle)) => {
+                        mesh3d.0 = handle.clone();
+                        *vis = Visibility::Inherited;
+                    }
+                    None => *vis = Visibility::Hidden,
+                }
+            }
+        }
+        let texture = match (&armor[index], &geo) {
+            (_, Some((path, _))) => items.armor_textures.get(path, items.images),
+            (Some(item), None) => {
+                let path = armor_texture(index, item, slot.trim, slot.dye);
                 items.armor_textures.get(&path, items.images)
             }
-            None => None,
+            (None, None) => None,
         };
         refresh_texture(
             &mut *items.entity_materials,
             &slot.material,
             texture.clone(),
         );
-        let shown = if texture.is_some() {
+        let shown = if texture.is_some() && geo.is_none() {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
         for entity in &slot.boxes {
-            if let Ok(mut vis) = visibility.get_mut(*entity) {
+            if let Ok((mut vis, _)) = nodes.get_mut(*entity) {
                 *vis = shown;
             }
         }

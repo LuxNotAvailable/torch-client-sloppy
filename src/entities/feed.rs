@@ -838,6 +838,11 @@ impl EntityAnim {
         self.sampled.shared.is_baby
     }
 
+    /// `onGround` as of the last tick (mod plugins' `EntityView`).
+    pub(crate) fn on_ground(&self) -> bool {
+        self.sampled.on_ground
+    }
+
     /// `positionRider`: seated `offset` from its vehicle's old and new spot.
     pub(crate) fn seat(&mut self, vehicle_old: [f64; 3], vehicle: [f64; 3], offset: [f64; 3]) {
         let add = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];

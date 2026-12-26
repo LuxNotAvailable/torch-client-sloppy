@@ -1,6 +1,8 @@
 //! Converted mods' entity types (`entities.json` in `.torchmod` packages):
 //! their sizes, so a modded entity's placeholder box, name tag and hitbox
-//! match the real thing until something draws it.
+//! match the real thing until something draws it, and their GeckoLib
+//! models (`geo`, drawn by `geckolib`). `dumped` draws what is left from
+//! the packages' `client.json`.
 
 use std::collections::HashMap;
 
@@ -28,6 +30,7 @@ static TYPES: RwLock<Option<HashMap<String, Size>>> = RwLock::new(None);
 /// packages both have keeps the first.
 pub fn load_packages(packages: &[(String, String)]) {
     let mut out = HashMap::new();
+    let mut geo = HashMap::new();
     for (package, text) in packages {
         let Ok(Value::Array(types)) = serde_json::from_str::<Value>(text) else {
             crate::log_warn!("mods", "{package}: its entities.json doesn't read");
@@ -39,6 +42,9 @@ pub fn load_packages(packages: &[(String, String)]) {
             };
             // Bounded: these become physics boxes (`azalea` pick and collide).
             let f = |k: &str, d: f32| t[k].as_f64().map_or(d, |v| v.clamp(0.0, 64.0) as f32);
+            if let Some(source) = super::geckolib::Source::from_json(&t["geo"]) {
+                geo.entry(name.to_owned()).or_insert(source);
+            }
             let height = f("height", FALLBACK.height);
             out.entry(name.to_owned()).or_insert(Size {
                 width: f("width", FALLBACK.width),
@@ -48,6 +54,7 @@ pub fn load_packages(packages: &[(String, String)]) {
         }
     }
     *TYPES.write() = Some(out);
+    super::geckolib::set_sources(geo);
     // Physics and picking size modded entities by this (`azalea_entity`).
     azalea::entity::MODDED_DIMENSIONS.get_or_init(|| {
         |raw| {
@@ -56,6 +63,19 @@ pub fn load_packages(packages: &[(String, String)]) {
                 .eye_height(s.eye_height)
         }
     });
+}
+
+/// Whether something draws a modded entity type (a plugin, its GeckoLib
+/// model, or its `client.json` look), so it shows no placeholder box or
+/// debug name.
+pub fn drawn(name: &str) -> bool {
+    drawn_before_dumped(name) || super::dumped::draws(name)
+}
+
+/// Whether a plugin or a GeckoLib model draws the type: both win over
+/// `client.json`.
+pub fn drawn_before_dumped(name: &str) -> bool {
+    crate::modapi::draws_entity(name) || super::geckolib::draws(name)
 }
 
 /// A modded entity type's size by its id (`create:contraption`).

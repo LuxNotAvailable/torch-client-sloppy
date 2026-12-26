@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use azalea_registry::Registry as _;
 use azalea_registry::builtin::EntityKind;
 use bevy::prelude::Resource;
@@ -10,6 +12,8 @@ pub struct Registry {
     pub specs: Vec<RenderSpec>,
     by_kind: Vec<Vec<usize>>,
     by_carried: [Vec<usize>; Carried::ALL.len()],
+    /// Modded types drawn from `client.json` (`dumped`), by id.
+    by_modded: HashMap<String, Vec<usize>>,
 }
 
 impl Registry {
@@ -18,6 +22,7 @@ impl Registry {
             specs: Vec::new(),
             by_kind: Vec::new(),
             by_carried: Default::default(),
+            by_modded: HashMap::new(),
         };
         super::render::register_all(&mut registry);
         registry
@@ -50,6 +55,25 @@ impl Registry {
     pub fn add_carried(&mut self, carried: Carried, spec: RenderSpec) {
         let idx = self.push(spec);
         self.by_carried[carried as usize].push(idx);
+    }
+
+    /// Adds a modded type's specs, once.
+    pub fn add_modded(&mut self, name: String, specs: impl FnOnce() -> Vec<RenderSpec>) {
+        if !self.by_modded.contains_key(&name) {
+            let specs = specs().into_iter().map(|spec| self.push(spec)).collect();
+            self.by_modded.insert(name, specs);
+        }
+    }
+
+    pub fn has_modded(&self) -> bool {
+        !self.by_modded.is_empty()
+    }
+
+    /// A modded type's specs; none when `taken`, by a plugin or a GeckoLib
+    /// model (`modded::drawn_before_dumped`).
+    pub fn specs_for_modded(&self, name: &str, taken: bool) -> Option<&[usize]> {
+        let specs = self.by_modded.get(name)?;
+        (!taken).then_some(specs.as_slice())
     }
 
     fn slot(&mut self, kind: EntityKind) -> &mut Vec<usize> {

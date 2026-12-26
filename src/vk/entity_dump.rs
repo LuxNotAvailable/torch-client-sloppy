@@ -125,7 +125,9 @@ pub struct LiveEntities {
 struct Registry {
     /// Index, the mesh data's id, and a hash of its contents.
     meshes: HashMap<u64, (u32, u64, u64)>,
-    images: HashMap<AssetId<Image>, (u32, usize)>,
+    images: HashMap<AssetId<Image>, (u32, usize, (u32, u32))>,
+    /// Indices of images gone from the cache: index, size, frame freed.
+    free_images: Vec<(u32, (u32, u32), u64)>,
     next_mesh: u32,
     next_image: u32,
     /// Frames sent, and the frame each mesh slot was last used on.
@@ -138,7 +140,39 @@ struct Registry {
 /// A mesh slot unused for this many frames gives its index back.
 const MESH_KEEP_FRAMES: u64 = 120;
 
+/// Frames a freed image index waits, so no frame in flight still reads it.
+const IMAGE_KEEP_FRAMES: u64 = 8;
+
 impl Registry {
+    /// Frees the indices of images gone from the cache (dropped armour
+    /// stacks: one per dye, so a server can send any number).
+    fn forget_images(&mut self, cache: &Cache) {
+        let now = self.frames;
+        let free = &mut self.free_images;
+        self.images.retain(|id, &mut (index, _, size)| {
+            let kept = cache.images.contains_key(id);
+            if !kept {
+                free.push((index, size, now));
+            }
+            kept
+        });
+    }
+
+    /// An index for a new `size` image: a long-freed one of that size,
+    /// which the renderer rewrites in place, or a fresh one.
+    fn image_index(&mut self, size: (u32, u32)) -> u32 {
+        let now = self.frames;
+        if let Some(at) = self
+            .free_images
+            .iter()
+            .position(|&(_, s, freed)| s == size && now - freed >= IMAGE_KEEP_FRAMES)
+        {
+            return self.free_images.swap_remove(at).0;
+        }
+        self.next_image += 1;
+        self.next_image - 1
+    }
+
     /// Gives back the indices of slots unused lately. Meshes built anew
     /// each frame (a fresh slot every time) would otherwise take a new
     /// index every frame, and the renderer's mesh table and geometry
@@ -229,16 +263,16 @@ fn particles_to_live(
             let (w, h, rgba) = &cache.images[id];
             let key = rgba.as_ptr() as usize;
             match registry.images.get(id) {
-                Some(&(index, at)) if at == key => index,
+                Some(&(index, at, _)) if at == key => index,
                 _ => {
                     let index = registry.images.get(id).map_or_else(
                         || {
                             registry.next_image += 1;
                             registry.next_image - 1
                         },
-                        |&(index, _)| index,
+                        |&(index, ..)| index,
                     );
-                    registry.images.insert(*id, (index, key));
+                    registry.images.insert(*id, (index, key, (*w, *h)));
                     frame.textures.push((index, *w, *h, rgba.clone()));
                     index
                 }
@@ -328,6 +362,7 @@ fn to_live(
     }
     let (registry, pending) = &mut live[channel];
     registry.forget_unused();
+    registry.forget_images(cache);
     let now = registry.frames;
     for mesh in &used_meshes {
         registry.used.insert(mesh.slot, now);
@@ -389,11 +424,14 @@ fn to_live(
             let (w, h, rgba) = &cache.images[id];
             let key = rgba.as_ptr() as usize;
             match registry.images.get(id) {
-                Some(&(index, at)) if at == key => index,
+                Some(&(index, at, _)) if at == key => index,
                 _ => {
-                    let index = registry.next_image;
-                    registry.next_image += 1;
-                    registry.images.insert(*id, (index, key));
+                    // A modified image takes a new index; its old one is freed.
+                    if let Some((old, _, size)) = registry.images.remove(id) {
+                        registry.free_images.push((old, size, registry.frames));
+                    }
+                    let index = registry.image_index((*w, *h));
+                    registry.images.insert(*id, (index, key, (*w, *h)));
                     frame.textures.push((index, *w, *h, rgba.clone()));
                     super::live::count_new(1, rgba.len());
                     index
@@ -918,6 +956,27 @@ pub fn read(bytes: &[u8]) -> Result<Snapshot, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_freed_image_index_comes_back_for_its_size_after_a_wait() {
+        let mut registry = Registry::default();
+        let mut cache = Cache::default();
+        let id = AssetId::<Image>::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(7),
+        };
+        cache.images.insert(id, (64, 32, vec![0; 64 * 32 * 4]));
+        let first = registry.image_index((64, 32));
+        registry.images.insert(id, (first, 0, (64, 32)));
+
+        // The image goes; its index waits out the frames in flight.
+        cache.images.clear();
+        registry.forget_images(&cache);
+        assert!(registry.images.is_empty());
+        assert_ne!(registry.image_index((64, 32)), first);
+        registry.frames += IMAGE_KEEP_FRAMES;
+        assert_ne!(registry.image_index((128, 64)), first);
+        assert_eq!(registry.image_index((64, 32)), first);
+    }
 
     #[test]
     fn a_snapshot_reads_back() {

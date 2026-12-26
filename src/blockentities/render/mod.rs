@@ -176,6 +176,11 @@ mod test_support {
                 &[("facing", "east")],
             ));
         }
+        let mut modded = test_state("wood:ash_sign", &[("rotation", "0")]);
+        if let Some(state) = Arc::get_mut(&mut modded.state) {
+            state.look = Some(Arc::new(crate::entities::dumped::test_sign()));
+        }
+        out.push(modded);
         for block in SKULLS {
             if block.contains("_wall_") {
                 out.push(test_state(

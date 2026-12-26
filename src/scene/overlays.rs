@@ -533,9 +533,9 @@ pub(crate) fn update_hitboxes(
     };
     for anim in view.entities.iter() {
         // Its type's dumped size (`entities::modded`); none when a plugin
-        // draws it.
+        // or its GeckoLib model draws it.
         if let Some(raw) = modded.get(&anim.id)
-            && !crate::protocol::modded_entity(*raw).is_some_and(crate::modapi::draws_entity)
+            && !crate::protocol::modded_entity(*raw).is_some_and(crate::entities::modded::drawn)
         {
             let size = crate::entities::modded::size_of_raw(*raw);
             boxed_placeholder(anim.position(partial), size, &mut positions, &mut colors);

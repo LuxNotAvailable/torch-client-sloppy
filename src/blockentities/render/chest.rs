@@ -32,7 +32,7 @@ fn chest_type(st: &BeState) -> &str {
 fn key(st: &BeState) -> Option<u64> {
     Some(
         GeomKey::new()
-            .str(material(st))
+            .str(dumped_texture(st).unwrap_or_else(|| material(st)))
             .str(chest_type(st))
             .finish(),
     )
@@ -72,7 +72,20 @@ fn material(st: &BeState) -> &'static str {
     }
 }
 
+/// A modded chest's own texture, when its package names one.
+fn dumped_texture(st: &BeState) -> Option<&str> {
+    let textures = st.state.look.as_deref()?;
+    match st.state.chest_half {
+        ChestHalf::Left => textures.left.as_deref(),
+        ChestHalf::Right => textures.right.as_deref(),
+        ChestHalf::Single => textures.texture(&st.state.block),
+    }
+}
+
 fn texture(st: &BeState) -> String {
+    if let Some(texture) = dumped_texture(st) {
+        return texture.to_owned();
+    }
     let material = material(st);
     if material == "ender" {
         return "entity/chest/ender".to_string();
@@ -189,6 +202,27 @@ mod tests {
         setup(&model, &mut parts, &st);
         let expected = -(0.875 * FRAC_PI_2);
         assert!((parts[model.id("lid")].x_rot - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_modded_chest_takes_its_package_s_textures() {
+        let st = |half: &str| {
+            let mut st = super::super::test_state("chest", &[("facing", "south"), ("type", half)]);
+            let state = std::sync::Arc::get_mut(&mut st.state).unwrap();
+            state.look = Some(std::sync::Arc::new(crate::entities::dumped::BlockLook {
+                single: Some("wood:entity/chest/ash".into()),
+                left: Some("wood:entity/chest/ash_left".into()),
+                ..Default::default()
+            }));
+            st
+        };
+        assert_eq!(texture(&st("single")), "wood:entity/chest/ash");
+        assert_eq!(texture(&st("left")), "wood:entity/chest/ash_left");
+        // One it doesn't name is vanilla's.
+        let vanilla = super::super::test_state("chest", &[("type", "right")]);
+        assert_eq!(texture(&st("right")), texture(&vanilla));
+        let plain = super::super::test_state("chest", &[("type", "single")]);
+        assert_ne!(key(&st("single")), key(&plain));
     }
 
     #[test]

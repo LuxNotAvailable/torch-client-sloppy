@@ -3,14 +3,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use azalea::block::BlockState;
 use azalea_core::direction::Direction;
-use azalea_core::position::BlockPos;
+use azalea_core::position::{BlockPos, ChunkPos, ChunkSectionBlockPos};
 use azalea_protocol::packets::game::c_block_entity_data::ClientboundBlockEntityData;
 use azalea_protocol::packets::game::c_block_event::ClientboundBlockEvent;
 use azalea_protocol::packets::game::c_level_chunk_with_light::BlockEntity as PacketBlockEntity;
 use azalea_registry::builtin::BlockEntityKind;
+use azalea_world::palette::Palette;
 use simdnbt::owned::{NbtCompound, NbtTag};
 
 use super::sim::{self, Anim, TickCtx};
+use crate::entities::dumped::{self, BlockLook};
 use crate::text::{Span, Style};
 use crate::util::dye::{DYES, id_by_name};
 
@@ -23,6 +25,8 @@ pub struct BlockStateInfo {
     pub rotation: u32,
     pub chest_half: ChestHalf,
     pub powered: bool,
+    /// A modded chest's or sign's look (`entities::dumped`).
+    pub look: Option<Arc<BlockLook>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +55,7 @@ impl BlockStateInfo {
             rotation,
             chest_half,
             powered,
+            look: None,
         }
     }
 
@@ -177,7 +182,16 @@ struct Store {
     published: Arc<HashMap<[i32; 3], BlockEntityInfo>>,
     next_rev: u64,
     game_time: u64,
+    /// Chunks that arrived since the last [`publish`], to look for modded
+    /// chests and signs in: the packet's block entities leave the mods' out.
+    arrived: Vec<ChunkPos>,
+    /// Modded signs' text that came before their block was in the world.
+    early_signs: HashMap<[i32; 3], BlockEntityData>,
 }
+
+/// How many [`Store::early_signs`] wait at most (a server may send text for
+/// blocks that never come).
+const MAX_EARLY_SIGNS: usize = 4096;
 
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 
@@ -190,6 +204,9 @@ fn store() -> MutexGuard<'static, Store> {
 
 pub fn on_chunk(chunk_x: i32, chunk_z: i32, entities: &[PacketBlockEntity]) {
     let mut store = store();
+    if dumped::has_blocks() {
+        store.arrived.push(ChunkPos::new(chunk_x, chunk_z));
+    }
     let empty = NbtCompound::default();
     for entity in entities {
         let x = chunk_x * 16 + ((entity.packed_xz >> 4) & 15) as i32;
@@ -206,6 +223,29 @@ pub fn on_chunk(chunk_x: i32, chunk_z: i32, entities: &[PacketBlockEntity]) {
 pub fn on_block_entity_data(packet: &ClientboundBlockEntityData) {
     let pos = [packet.pos.x, packet.pos.y, packet.pos.z];
     store().insert(pos, packet.block_entity_type, &packet.tag);
+}
+
+/// A mod's block entity, by its type id and network NBT, which azalea's
+/// packets can't hold: a sign's text is kept, anything else is the mod API's.
+pub fn on_modded_block_entity(pos: [i32; 3], name: &str, nbt: &[u8]) {
+    if !dumped::block(name).is_some_and(|look| look.sign.is_some()) {
+        return;
+    }
+    if let Some(data) = read_sign(nbt) {
+        store().put_sign(pos, data);
+    }
+}
+
+fn read_sign(nbt: &[u8]) -> Option<BlockEntityData> {
+    let tag = simdnbt::owned::read_unnamed(&mut std::io::Cursor::new(nbt)).ok()?;
+    let simdnbt::owned::Nbt::Some(tag) = tag else {
+        return None;
+    };
+    Some(BlockEntityData::Sign(sign_data(&tag)))
+}
+
+fn is_sign(kind: BlockEntityKind) -> bool {
+    matches!(kind, BlockEntityKind::Sign | BlockEntityKind::HangingSign)
 }
 
 pub fn on_block_event(packet: &ClientboundBlockEvent, world: &azalea_world::World) {
@@ -243,13 +283,13 @@ pub fn on_block_change(pos: BlockPos, new: BlockState) {
         Some(kind) => match store.entries.get_mut(&key) {
             Some(entry) if entry.kind == kind => {}
             _ => {
-                store
-                    .entries
-                    .insert(key, Entry::new(kind, Arc::new(BlockEntityData::None)));
+                let data = store.early_sign(key, kind);
+                store.entries.insert(key, Entry::new(kind, Arc::new(data)));
             }
         },
         // A piston move that just finished lingers (`publish`).
         None => {
+            store.early_signs.remove(&key);
             if !store.entries.get(&key).is_some_and(Entry::moving_piston) {
                 store.entries.remove(&key);
             }
@@ -262,11 +302,20 @@ pub fn on_forget_chunk(chunk_x: i32, chunk_z: i32) {
     store
         .entries
         .retain(|pos, _| pos[0] >> 4 != chunk_x || pos[2] >> 4 != chunk_z);
+    store.arrived.retain(|c| (c.x, c.z) != (chunk_x, chunk_z));
+    store
+        .early_signs
+        .retain(|pos, _| pos[0] >> 4 != chunk_x || pos[2] >> 4 != chunk_z);
 }
 
 pub fn reset() {
     let mut store = store();
     store.entries.clear();
+    store.arrived.clear();
+    store.early_signs.clear();
+    // The next server's modded blocks take the same state ids.
+    store.states.clear();
+    store.kinds.clear();
     store.published = Default::default();
 }
 
@@ -275,7 +324,73 @@ impl Store {
         *self
             .kinds
             .entry(state.id())
-            .or_insert_with(|| kind_for_block(crate::util::block_model::block_id(state)))
+            .or_insert_with(|| kind_for_state(state))
+    }
+
+    /// Adds the modded chests and signs of the chunks that arrived.
+    fn find_modded_looks(&mut self, world: &azalea_world::World) {
+        for at in std::mem::take(&mut self.arrived) {
+            let Some(chunk) = world.chunks.get(&at) else {
+                self.arrived.push(at);
+                continue;
+            };
+            let chunk = chunk.read();
+            let mut found = Vec::new();
+            for (i, section) in chunk.sections.iter().enumerate() {
+                let mut kind = |s: BlockState| {
+                    let looks = [
+                        BlockEntityKind::Chest,
+                        BlockEntityKind::Sign,
+                        BlockEntityKind::HangingSign,
+                    ];
+                    let modded = !s.is_vanilla();
+                    let kind = modded.then(|| self.kind_of(s)).flatten();
+                    kind.filter(|k| looks.contains(k))
+                };
+                let any = match &section.states.palette {
+                    Palette::SingleValue(s) => kind(*s).is_some(),
+                    Palette::Linear(list) | Palette::Hashmap(list) => {
+                        list.iter().any(|s| kind(*s).is_some())
+                    }
+                    Palette::Global => true,
+                };
+                if !any {
+                    continue;
+                }
+                let base = world.chunks.min_y() + i as i32 * 16;
+                for n in 0..4096u32 {
+                    let (x, y, z) = (n & 15, n >> 8, (n >> 4) & 15);
+                    let at_block = ChunkSectionBlockPos::new(x as u8, y as u8, z as u8);
+                    if let Some(kind) = kind(section.get_block_state(at_block)) {
+                        let pos = [at.x * 16 + x as i32, base + y as i32, at.z * 16 + z as i32];
+                        found.push((pos, kind));
+                    }
+                }
+            }
+            for (pos, kind) in found {
+                // One of vanilla's type came in the packet, with its text.
+                if self.entries.get(&pos).is_none_or(|e| e.kind != kind) {
+                    let data = self.early_sign(pos, kind);
+                    self.put(pos, kind, data);
+                }
+            }
+        }
+    }
+
+    fn put_sign(&mut self, pos: [i32; 3], data: BlockEntityData) {
+        match self.entries.get(&pos).map(|e| e.kind) {
+            Some(kind) if is_sign(kind) => self.put(pos, kind, data),
+            _ if self.early_signs.len() < MAX_EARLY_SIGNS => {
+                self.early_signs.insert(pos, data);
+            }
+            _ => {}
+        }
+    }
+
+    /// The text that came early for a block of `kind` now in the world.
+    fn early_sign(&mut self, pos: [i32; 3], kind: BlockEntityKind) -> BlockEntityData {
+        let data = self.early_signs.remove(&pos);
+        data.filter(|_| is_sign(kind)).unwrap_or_default()
     }
 
     fn insert(&mut self, pos: [i32; 3], kind: BlockEntityKind, tag: &NbtCompound) {
@@ -304,6 +419,26 @@ impl Store {
                 self.entries.insert(pos, Entry::new(kind, Arc::new(data)));
             }
         }
+    }
+}
+
+/// A modded block's chest or sign look, if its block entity is one.
+fn dumped_look(state: BlockState) -> Option<Arc<BlockLook>> {
+    if state.is_vanilla() {
+        return None;
+    }
+    crate::blocks::modded::with_state(state.id(), |s| s.block_entity)
+        .flatten()
+        .and_then(dumped::block)
+}
+
+fn kind_for_state(state: BlockState) -> Option<BlockEntityKind> {
+    let block = crate::util::block_model::block_id(state);
+    match dumped_look(state) {
+        Some(look) if look.sign.is_none() => Some(BlockEntityKind::Chest),
+        Some(_) if block.contains("hanging") => Some(BlockEntityKind::HangingSign),
+        Some(_) => Some(BlockEntityKind::Sign),
+        None => kind_for_block(block),
     }
 }
 
@@ -434,6 +569,8 @@ fn sign_data(tag: &NbtCompound) -> SignData {
 }
 
 fn sign_face(tag: &NbtCompound) -> SignFace {
+    // 1.21.1 stores each line as JSON text.
+    let json = crate::protocol::session() == 767;
     let mut face = SignFace {
         color: tag
             .string("color")
@@ -444,7 +581,7 @@ fn sign_face(tag: &NbtCompound) -> SignFace {
     };
     if let Some(messages) = tag.list("messages") {
         for (i, message) in messages.as_nbt_tags().into_iter().take(4).enumerate() {
-            face.lines[i] = component_spans(&message);
+            face.lines[i] = sign_line(&message, json);
         }
     }
     face
@@ -478,8 +615,12 @@ fn banner_layers(tag: &NbtCompound) -> Vec<super::banner::BannerLayer> {
         .collect()
 }
 
-fn component_spans(tag: &NbtTag) -> Vec<Span> {
-    let Some(text) = component(tag) else {
+fn sign_line(tag: &NbtTag, json: bool) -> Vec<Span> {
+    let text = match tag.string() {
+        Some(line) if json => serde_json::from_str(&line.to_string()).ok(),
+        _ => component(tag),
+    };
+    let Some(text) = text else {
         return Vec::new();
     };
     let mut spans = crate::client::chat_text::to_spans(&text);
@@ -505,6 +646,7 @@ pub fn publish(
     let mut store = store();
     let store = &mut *store;
     store.game_time = game_time;
+    store.find_modded_looks(world);
 
     let mut snapshot: HashMap<[i32; 3], BlockEntityInfo> =
         HashMap::with_capacity(store.entries.len());
@@ -521,7 +663,7 @@ pub fn publish(
         };
         if kinds
             .entry(state.id())
-            .or_insert_with(|| kind_for_block(crate::util::block_model::block_id(state)))
+            .or_insert_with(|| kind_for_state(state))
             .is_none()
         {
             // A finished piston move keeps drawing for a moment, so the
@@ -608,7 +750,7 @@ fn resolve(
         .entry(state.id())
         .or_insert_with(|| {
             let block = crate::blocks::info::info(state);
-            Arc::new(BlockStateInfo::new(
+            let mut info = BlockStateInfo::new(
                 state.id(),
                 block.id.to_string(),
                 block
@@ -616,7 +758,9 @@ fn resolve(
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-            ))
+            );
+            info.look = dumped_look(state);
+            Arc::new(info)
         })
         .clone()
 }
@@ -697,6 +841,91 @@ mod tests {
     }
 
     #[test]
+    fn a_modded_chest_in_an_arriving_chunk_is_found() {
+        use azalea_world::Chunk;
+        let modded = BlockState::from_network(BlockState::MAX_STATE as u32 + 900);
+        assert!(!modded.is_vanilla());
+        let mut world = azalea_world::World::default();
+        let at = ChunkPos::new(-2, 3);
+        let mut store = Store::default();
+        store.arrived.push(at);
+        store
+            .kinds
+            .insert(modded.id(), Some(BlockEntityKind::Chest));
+        store.find_modded_looks(&world);
+        assert_eq!(store.arrived.len(), 1, "waits for its chunk");
+
+        let pos = BlockPos::new(-2 * 16 + 5, -40, 3 * 16 + 9);
+        let mut chunk = Chunk::default();
+        chunk.set_block_state(&(&pos).into(), modded, world.chunks.min_y());
+        // The world keeps chunks weakly.
+        let _chunk = world.chunks.upsert(at, chunk);
+        store.find_modded_looks(&world);
+        let found: Vec<_> = store.entries.iter().map(|(p, e)| (*p, e.kind)).collect();
+        assert_eq!(found, [([pos.x, pos.y, pos.z], BlockEntityKind::Chest)]);
+        assert!(store.arrived.is_empty());
+
+        // A sign the packet did carry keeps its text.
+        let key = [pos.x, pos.y, pos.z];
+        store.kinds.insert(modded.id(), Some(BlockEntityKind::Sign));
+        let text = BlockEntityData::Sign(SignData {
+            waxed: true,
+            ..SignData::default()
+        });
+        store.put(key, BlockEntityKind::Sign, text.clone());
+        store.arrived.push(at);
+        store.find_modded_looks(&world);
+        assert_eq!(*store.entries[&key].data, text);
+
+        // A mod's own type: its text comes ahead of the chunk, then on edits.
+        store.entries.clear();
+        store.put_sign(key, text.clone());
+        assert!(store.entries.is_empty(), "no block yet");
+        store.arrived.push(at);
+        store.find_modded_looks(&world);
+        assert_eq!(*store.entries[&key].data, text);
+        assert!(store.early_signs.is_empty());
+        store.put_sign(key, BlockEntityData::Sign(SignData::default()));
+        assert_ne!(*store.entries[&key].data, text);
+    }
+
+    #[test]
+    fn a_modded_sign_s_network_nbt_reads_and_bad_nbt_is_refused() {
+        let face = compound(vec![(
+            "messages",
+            NbtTag::List(simdnbt::owned::NbtList::String(vec![
+                "one".into(),
+                "two".into(),
+            ])),
+        )]);
+        let mut bytes = Vec::new();
+        simdnbt::owned::Nbt::new(
+            "".into(),
+            compound(vec![("front_text", NbtTag::Compound(face))]),
+        )
+        .write_unnamed(&mut bytes);
+        let Some(BlockEntityData::Sign(sign)) = read_sign(&bytes) else {
+            panic!("reads");
+        };
+        assert_eq!(sign.front.lines[1][0].text, "two");
+        assert_eq!(read_sign(&bytes[..bytes.len() / 2]), None);
+        assert_eq!(read_sign(&[]), None);
+        // Lists nested past the limit.
+        let mut deep = vec![10, 9, 0, 0];
+        deep.extend([9, 0, 0, 0, 1].repeat(5000));
+        assert_eq!(read_sign(&deep), None);
+    }
+
+    #[test]
+    fn a_1_21_1_sign_line_is_json() {
+        let spans = sign_line(&string(r#"{"text":"hi","color":"red"}"#), true);
+        assert_eq!((spans.len(), spans[0].text.as_str()), (1, "hi"));
+        assert_eq!(spans[0].style.color, 0xFF_5555);
+        assert!(sign_line(&string("\"\""), true).is_empty());
+        assert!(sign_line(&string("{bad"), true).is_empty());
+    }
+
+    #[test]
     fn a_single_chest_stands_alone() {
         let single = Arc::new(BlockStateInfo::new(
             3,
@@ -729,7 +958,7 @@ mod tests {
     #[test]
     fn a_plain_sign_line_decodes_to_one_span() {
         let tag = string("hello");
-        let spans = component_spans(&tag);
+        let spans = sign_line(&tag, false);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, "hello");
         assert_eq!(spans[0].style.color, INHERIT_COLOR);
@@ -741,7 +970,7 @@ mod tests {
             ("text", string("hi")),
             ("color", string("red")),
         ]));
-        let spans = component_spans(&tag);
+        let spans = sign_line(&tag, false);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].style.color, 0xFF_5555);
     }

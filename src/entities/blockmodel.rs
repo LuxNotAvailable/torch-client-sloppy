@@ -75,13 +75,15 @@ struct QuadBuf {
 impl QuadBuf {
     fn push(&mut self, quad: &BakedQuad) {
         let base = self.positions.len() as u32;
-        let normal = quad.normal;
+        let data = quad.data().unwrap_or_default();
+        let normal = data.lit_normal(quad.normal);
+        let [r, g, b] = data.tinted([1.0; 3]).map(crate::util::mth::srgb_to_linear);
         let shade = quad.shade(crate::client::dimension::current().cardinal());
         for i in 0..4 {
             self.positions.push(quad.pos[i]);
             self.uvs.push(quad.uv[i]);
             self.normals.push(normal);
-            self.colors.push([1.0, 1.0, 1.0, shade]);
+            self.colors.push([r, g, b, shade]);
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);

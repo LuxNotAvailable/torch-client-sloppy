@@ -72,11 +72,18 @@ pub(super) fn draw_shadows(
         }
         for (anim, st) in view.entities.iter().zip(&sampled.states) {
             let facts = crate::entities::facts::facts(anim.kind);
-            if facts.shadow_radius > 0.0 && !anim.is_invisible() {
+            let radius = match anim.kind {
+                // A modded entity: its own renderer's, when dumped.
+                azalea_registry::builtin::EntityKind::Marker => {
+                    crate::entities::dumped::of_entity(anim.id).map_or(0.0, |e| e.shadow)
+                }
+                _ => facts.shadow_radius,
+            };
+            if radius > 0.0 && !anim.is_invisible() {
                 // `MobRenderer`: babies' shadows shrink with them.
                 cast(
                     Vec3::from(anim.position(partial)),
-                    facts.shadow_radius * st.age_scale * st.scale,
+                    radius * st.age_scale * st.scale,
                     facts.shadow_strength,
                 );
             }

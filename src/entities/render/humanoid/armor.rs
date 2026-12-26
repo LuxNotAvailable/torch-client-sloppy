@@ -91,6 +91,13 @@ pub fn register_set(
                 .with_glint(GLINT[slot]),
         );
     }
+    // GeckoLib pieces: their bones on the same parts (`geckolib::armor`).
+    for slot in 0..4 {
+        // Leaked: one name per armour set, made once at startup.
+        let name = Box::leak(format!("{}_geckolib", names[slot]).into_boxed_str());
+        let spec = crate::entities::geckolib::armor::spec(name, slot, layers[slot], setup);
+        registry.add_many(kinds, spec);
+    }
     super::elytra::register(registry, kinds);
 }
 
@@ -98,6 +105,9 @@ pub(crate) fn equipment_asset(item: Option<&str>) -> &'static str {
     let Some(id) = item else {
         return "iron";
     };
+    if is_modded(id) {
+        return crate::items::modded::equipment(id).unwrap_or("iron");
+    }
     let id = id.rsplit(':').next().unwrap_or(id);
     if id == "turtle_helmet" {
         return "turtle_scute";
@@ -110,6 +120,34 @@ pub(crate) fn equipment_asset(item: Option<&str>) -> &'static str {
         "netherite" => "netherite",
         "copper" => "copper",
         _ => "iron",
+    }
+}
+
+/// A mod's item (`create:copper_diving_helmet`): its asset comes from its package.
+fn is_modded(id: &str) -> bool {
+    id.split_once(':').is_some_and(|(ns, _)| ns != "minecraft")
+}
+
+/// Whether a worn item draws an armour layer: a modded one only with an
+/// equipment asset and no GeckoLib model (`geckolib::armor` draws those).
+fn worn(item: Option<&str>) -> bool {
+    item.is_some_and(|id| {
+        !is_modded(id)
+            || (crate::items::modded::equipment(id).is_some()
+                && !crate::entities::geckolib::armor::worn(id))
+    })
+}
+
+/// An equipment layer's sheet: `ns:name` in that mod's assets.
+fn layer_file(layer_type: &str, texture: &str) -> std::path::PathBuf {
+    let path = |name: &str| format!("textures/entity/equipment/{layer_type}/{name}.png");
+    match texture.split_once(':') {
+        Some((ns, name)) if ns != "minecraft" => crate::assets_root().parent().map_or_else(
+            || crate::assets_root().join(path(name)),
+            |a| a.join(ns).join(path(name)),
+        ),
+        Some((_, name)) => crate::assets_root().join(path(name)),
+        None => crate::assets_root().join(path(texture)),
     }
 }
 
@@ -170,9 +208,21 @@ pub(crate) const STACK_PREFIX: &str = "equipment_stack/";
 fn equipment_assets() -> &'static HashMap<String, EquipmentAsset> {
     static ASSETS: OnceLock<HashMap<String, EquipmentAsset>> = OnceLock::new();
     ASSETS.get_or_init(|| {
-        let dir = crate::assets_root().join("equipment");
+        // Vanilla's bare (`iron`), mods' namespaced (`create:copper`).
+        let mut dirs = vec![(String::new(), crate::assets_root().join("equipment"))];
+        if let Some(assets) = crate::assets_root().parent() {
+            dirs.extend(
+                crate::platform::assets::namespaces()
+                    .into_iter()
+                    .map(|ns| (format!("{ns}:"), assets.join(&ns).join("equipment"))),
+            );
+        }
         let mut out = HashMap::new();
-        for path in crate::platform::assets::read_dir(&dir) {
+        for (prefix, path) in dirs.iter().flat_map(|(prefix, dir)| {
+            crate::platform::assets::read_dir(dir)
+                .into_iter()
+                .map(move |path| (prefix, path))
+        }) {
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
@@ -219,7 +269,7 @@ fn equipment_assets() -> &'static HashMap<String, EquipmentAsset> {
                 })
                 .collect();
             out.insert(
-                id.to_owned(),
+                format!("{prefix}{id}"),
                 EquipmentAsset {
                     trim_overrides,
                     layers: LAYER_TYPES
@@ -238,13 +288,26 @@ fn equipment_assets() -> &'static HashMap<String, EquipmentAsset> {
 }
 
 pub(crate) fn slot_texture(item: Option<&str>, layer_type: &str) -> String {
-    trimmed_texture(item, layer_type, None)
+    trimmed_texture(item, layer_type, None, None)
 }
 
-/// Trims bake into the armour sheet, so a trimmed piece always goes through
-/// [`stack`], keyed by pattern and palette.
-pub(crate) fn trimmed_texture(item: Option<&str>, layer_type: &str, trim: Option<Trim>) -> String {
+/// Trims and a stack's own dye (`dyed_color`, on dyeable layers) bake into
+/// the armour sheet, so such a piece goes through [`stack`], keyed by
+/// `@rrggbb`, pattern and palette.
+pub(crate) fn trimmed_texture(
+    item: Option<&str>,
+    layer_type: &str,
+    trim: Option<Trim>,
+    dye: Option<u32>,
+) -> String {
     let asset = equipment_asset(item);
+    let dyeable = equipment_assets()
+        .get(asset)
+        .is_some_and(|a| a.layers(layer_type).iter().any(|l| l.dye.is_some()));
+    let dyed = match dye.filter(|_| dyeable && item.is_some()) {
+        Some(rgb) => format!("{asset}@{:06x}", rgb & 0xFF_FFFF),
+        None => asset.to_owned(),
+    };
     if let Some(trim) = trim.filter(|_| item.is_some()) {
         let palette = equipment_assets()
             .get(asset)
@@ -252,7 +315,7 @@ pub(crate) fn trimmed_texture(item: Option<&str>, layer_type: &str, trim: Option
             .cloned()
             .unwrap_or_else(|| format!("trim/{}", trim.material));
         return format!(
-            "{STACK_PREFIX}{layer_type}/{asset}+{}+{palette}",
+            "{STACK_PREFIX}{layer_type}/{dyed}+{}+{palette}",
             trim.pattern
         );
     }
@@ -260,11 +323,11 @@ pub(crate) fn trimmed_texture(item: Option<&str>, layer_type: &str, trim: Option
         return format!("entity/equipment/{layer_type}/{asset}");
     };
     match layers {
-        [only] if only.dye.is_none() => {
+        [only] if only.dye.is_none() && !only.texture.contains(':') => {
             format!("entity/equipment/{layer_type}/{}", only.texture)
         }
         [] => format!("entity/equipment/{layer_type}/{asset}"),
-        _ => format!("{STACK_PREFIX}{layer_type}/{asset}"),
+        _ => format!("{STACK_PREFIX}{layer_type}/{dyed}"),
     }
 }
 
@@ -276,20 +339,29 @@ pub(crate) fn has_layer(item: Option<&str>, layer_type: &str) -> bool {
 }
 
 /// Sheet for armour slot `slot` (0 helmet .. 3 boots).
-pub(crate) fn armor_slot_texture(slot: usize, item: Option<&str>, trim: Option<Trim>) -> String {
+pub(crate) fn armor_slot_texture(
+    slot: usize,
+    item: Option<&str>,
+    trim: Option<Trim>,
+    dye: Option<u32>,
+) -> String {
     let layer = if slot == 2 {
         LAYER_HUMANOID_LEGGINGS
     } else {
         LAYER_HUMANOID
     };
-    trimmed_texture(item, layer, trim)
+    trimmed_texture(item, layer, trim, dye)
 }
 
 pub(crate) fn stack(rest: &str) -> Option<image::RgbaImage> {
     let (layer_type, rest) = rest.split_once('/')?;
     let mut parts = rest.split('+');
-    let asset = parts.next()?;
-    let mut base = layered(layer_type, asset)?;
+    let first = parts.next()?;
+    let (asset, dye) = match first.split_once('@') {
+        Some((asset, rgb)) => (asset, u32::from_str_radix(rgb, 16).ok()),
+        None => (first, None),
+    };
+    let mut base = layered(layer_type, asset, dye)?;
     if let (Some(pattern), Some(palette)) = (parts.next(), parts.next()) {
         match trim_overlay(layer_type, pattern, palette) {
             Some(trim) if trim.dimensions() == base.dimensions() => over_onto(&mut base, &trim),
@@ -334,24 +406,19 @@ fn trim_overlay(layer_type: &str, pattern: &str, palette: &str) -> Option<image:
     Some(sheet)
 }
 
-fn layered(layer_type: &str, asset: &str) -> Option<image::RgbaImage> {
+fn layered(layer_type: &str, asset: &str, dyed: Option<u32>) -> Option<image::RgbaImage> {
     let layers = equipment_assets()
         .get(asset)
         .map_or(&[][..], |a| a.layers(layer_type));
     let Some((first, others)) = layers.split_first() else {
-        let file = crate::assets_root().join(format!(
-            "textures/entity/equipment/{layer_type}/{asset}.png"
-        ));
+        let file = layer_file(layer_type, asset);
         return crate::platform::assets::open_image(&file)
             .ok()
             .map(|img| img.to_rgba8());
     };
 
     let sheet = |layer: &EquipmentLayer| {
-        let file = crate::assets_root().join(format!(
-            "textures/entity/equipment/{layer_type}/{}.png",
-            layer.texture
-        ));
+        let file = layer_file(layer_type, &layer.texture);
         crate::platform::assets::open_image(&file)
             .ok()
             .map(|img| img.to_rgba8())
@@ -359,7 +426,7 @@ fn layered(layer_type: &str, asset: &str) -> Option<image::RgbaImage> {
 
     let mut base = sheet(first)?;
     if let Some(dye) = first.dye {
-        tint(&mut base, dye);
+        tint(&mut base, dyed.unwrap_or(dye));
     }
     for layer in others {
         let Some(mut over) = sheet(layer) else {
@@ -381,7 +448,7 @@ fn layered(layer_type: &str, asset: &str) -> Option<image::RgbaImage> {
             continue;
         }
         if let Some(dye) = layer.dye {
-            tint(&mut over, dye);
+            tint(&mut over, dyed.unwrap_or(dye));
         }
         over_onto(&mut base, &over);
     }
@@ -419,6 +486,7 @@ fn helmet_texture(st: &EntityState) -> TexturePath {
         0,
         st.extras.equipment.helmet.as_deref(),
         st.extras.equipment.armor_trims[0],
+        st.extras.equipment.armor_dyes[0],
     )
     .into()
 }
@@ -428,6 +496,7 @@ fn chestplate_texture(st: &EntityState) -> TexturePath {
         1,
         st.extras.equipment.chestplate.as_deref(),
         st.extras.equipment.armor_trims[1],
+        st.extras.equipment.armor_dyes[1],
     )
     .into()
 }
@@ -437,6 +506,7 @@ fn leggings_texture(st: &EntityState) -> TexturePath {
         2,
         st.extras.equipment.leggings.as_deref(),
         st.extras.equipment.armor_trims[2],
+        st.extras.equipment.armor_dyes[2],
     )
     .into()
 }
@@ -446,6 +516,7 @@ fn boots_texture(st: &EntityState) -> TexturePath {
         3,
         st.extras.equipment.boots.as_deref(),
         st.extras.equipment.armor_trims[3],
+        st.extras.equipment.armor_dyes[3],
     )
     .into()
 }
@@ -463,16 +534,16 @@ pub const SMALL_STAND: [fn(&EntityState) -> bool; 4] =
     [small_helmet, small_chestplate, small_leggings, small_boots];
 
 fn has_helmet(st: &EntityState) -> bool {
-    st.extras.equipment.helmet.is_some()
+    worn(st.extras.equipment.helmet)
 }
 fn has_chestplate(st: &EntityState) -> bool {
-    st.extras.equipment.chestplate.is_some()
+    worn(st.extras.equipment.chestplate)
 }
 fn has_leggings(st: &EntityState) -> bool {
-    st.extras.equipment.leggings.is_some()
+    worn(st.extras.equipment.leggings)
 }
 fn has_boots(st: &EntityState) -> bool {
-    st.extras.equipment.boots.is_some()
+    worn(st.extras.equipment.boots)
 }
 
 fn adult_helmet(st: &EntityState) -> bool {
@@ -558,19 +629,58 @@ mod tests {
 
     #[test]
     fn only_a_layered_or_dyed_asset_takes_a_stack_name() {
-        assert!(!armor_slot_texture(0, Some("iron_helmet"), None).starts_with(STACK_PREFIX));
-        assert!(!armor_slot_texture(0, None, None).starts_with(STACK_PREFIX));
+        assert!(!armor_slot_texture(0, Some("iron_helmet"), None, None).starts_with(STACK_PREFIX));
+        assert!(!armor_slot_texture(0, None, None, None).starts_with(STACK_PREFIX));
         if equipment_assets().contains_key("leather") {
             assert_eq!(
-                armor_slot_texture(0, Some("leather_boots"), None),
+                armor_slot_texture(0, Some("leather_boots"), None, None),
                 format!("{STACK_PREFIX}humanoid/leather")
             );
             assert_eq!(
-                armor_slot_texture(2, Some("leather_leggings"), None),
+                armor_slot_texture(2, Some("leather_leggings"), None, None),
                 format!("{STACK_PREFIX}humanoid_leggings/leather")
             );
             assert!(stack("humanoid/leather").is_some());
         }
+    }
+
+    #[test]
+    fn a_dyed_piece_takes_its_own_colour() {
+        if !equipment_assets().contains_key("leather") {
+            return;
+        }
+        let path = armor_slot_texture(1, Some("leather_chestplate"), None, Some(0x3355AA));
+        assert_eq!(path, format!("{STACK_PREFIX}humanoid/leather@3355aa"));
+        // Undyeable armour ignores a dye: one sheet for every stack.
+        assert!(
+            !armor_slot_texture(1, Some("iron_chestplate"), None, Some(0x3355AA)).contains('@')
+        );
+        let dyed = stack("humanoid/leather@3355aa").unwrap();
+        let plain = stack("humanoid/leather").unwrap();
+        assert_eq!(dyed.dimensions(), plain.dimensions());
+        assert_ne!(dyed.as_raw(), plain.as_raw());
+        let trimmed = armor_slot_texture(
+            1,
+            Some("leather_chestplate"),
+            Some(Trim::new("bolt", "gold")),
+            Some(1),
+        );
+        assert!(trimmed.starts_with(&format!("{STACK_PREFIX}humanoid/leather@000001+bolt+")));
+    }
+
+    #[test]
+    fn modded_armour_finds_its_package_s_equipment_asset() {
+        crate::items::modded::load_test_package();
+        assert_eq!(equipment_asset(Some("fd:cap")), "fd:steel");
+        assert!(worn(Some("fd:cap")) && worn(Some("iron_helmet")));
+        // A modded head item with no asset (GeckoLib's, a block) draws no armour.
+        assert!(!worn(Some("fd:knife")) && !worn(None));
+        let file = layer_file("humanoid", "fd:steel");
+        assert!(file.ends_with("fd/textures/entity/equipment/humanoid/steel.png"));
+        assert!(
+            layer_file("humanoid", "minecraft:iron")
+                .ends_with("minecraft/textures/entity/equipment/humanoid/iron.png")
+        );
     }
 
     #[test]
@@ -592,18 +702,18 @@ mod tests {
     #[test]
     fn a_trim_on_its_own_material_takes_the_darker_palette_and_bakes_in() {
         let trim = Some(Trim::new("bolt", "gold"));
-        let path = armor_slot_texture(1, Some("golden_chestplate"), trim);
+        let path = armor_slot_texture(1, Some("golden_chestplate"), trim, None);
         assert_eq!(
             path,
             format!("{STACK_PREFIX}humanoid/gold+bolt+trim/gold_darker")
         );
-        let iron = armor_slot_texture(2, Some("iron_leggings"), trim);
+        let iron = armor_slot_texture(2, Some("iron_leggings"), trim, None);
         assert_eq!(
             iron,
             format!("{STACK_PREFIX}humanoid_leggings/iron+bolt+trim/gold")
         );
 
-        let plain = layered("humanoid", "gold").expect("gold armour sheet");
+        let plain = layered("humanoid", "gold", None).expect("gold armour sheet");
         let trimmed = stack("humanoid/gold+bolt+trim/gold_darker").expect("trimmed sheet");
         assert_eq!(plain.dimensions(), trimmed.dimensions());
         assert_ne!(plain, trimmed);

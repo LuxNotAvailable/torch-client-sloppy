@@ -307,6 +307,20 @@ impl PartDef {
         }
     }
 
+    /// A part read from data (`entities::dumped`), not built by the ported
+    /// builder calls.
+    pub fn from_parts(
+        cubes: Vec<CubeDef>,
+        pose: PartPose,
+        children: Vec<(String, PartDef)>,
+    ) -> PartDef {
+        PartDef {
+            cubes,
+            pose,
+            children,
+        }
+    }
+
     pub fn child(&mut self, name: &str, cubes: CubeList, pose: PartPose) -> &mut PartDef {
         let mut child = PartDef::new(cubes.cubes, pose);
         if let Some(idx) = self.children.iter().position(|(n, _)| n == name) {
@@ -384,6 +398,10 @@ impl MeshDef {
         MeshDef {
             root: PartDef::new(Vec::new(), PartPose::ZERO),
         }
+    }
+
+    pub fn from_root(root: PartDef) -> MeshDef {
+        MeshDef { root }
     }
 
     pub fn root(&mut self) -> &mut PartDef {

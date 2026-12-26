@@ -9,10 +9,13 @@ use crate::blockentities::feed::{BlockEntityData, SignData, SignFace};
 use crate::blockentities::text;
 use crate::blockentities::{BeRegistry, BeSpec, BeState, BuiltTexture, GeomKey};
 use crate::entities::Blend;
+use crate::entities::dumped::SignBoard;
+use crate::entities::geom::{BakedModel, LayerDef, MeshDef, PartState};
 use crate::gui::atlas::GuiAtlas;
 
 /// The board and post are baked block models since 26.3, so only the text is
-/// drawn here.
+/// drawn here, and a modded sign's board (`entities::dumped`), whose mod is
+/// older.
 pub fn register(registry: &mut BeRegistry) {
     registry.add_many(
         &[BlockEntityKind::Sign, BlockEntityKind::HangingSign],
@@ -33,6 +36,73 @@ pub fn register(registry: &mut BeRegistry) {
             .with_blend(Blend::Translucent)
             .with_full_bright(back_full_bright),
     );
+    registry.add_many(
+        &[BlockEntityKind::Sign, BlockEntityKind::HangingSign],
+        BeSpec::model(
+            "modded_sign",
+            board_key,
+            board_layer,
+            board_texture,
+            board_setup,
+        )
+        .with_transform(board_transform),
+    );
+}
+
+/// A modded sign's board and texture; none when the package's layer isn't
+/// the kind of sign the block is.
+fn board(st: &BeState) -> Option<(&SignBoard, &str)> {
+    let look = st.state.look.as_deref()?;
+    let sign = look.sign.as_ref()?;
+    let texture = look.texture(&st.state.block)?;
+    (sign.hanging == (st.kind == BlockEntityKind::HangingSign)).then_some((sign, texture))
+}
+
+fn board_key(st: &BeState) -> Option<u64> {
+    let (sign, texture) = board(st)?;
+    let shape = if sign.hanging { "hanging" } else { "plain" };
+    Some(GeomKey::new().str(shape).str(texture).finish())
+}
+
+fn board_layer(st: &BeState) -> LayerDef {
+    match board(st) {
+        Some((sign, _)) => sign.layer.clone(),
+        None => LayerDef::create(MeshDef::new(), 64, 32),
+    }
+}
+
+fn board_texture(st: &BeState) -> String {
+    board(st).map_or_else(String::new, |(_, texture)| texture.to_owned())
+}
+
+/// `SignRenderer` and `HangingSignRenderer`: a wall sign has no post, a
+/// hanging one its chains by what it hangs from.
+fn board_setup(model: &BakedModel, parts: &mut [PartState], st: &BeState) {
+    let wall = is_wall(&st.state.block);
+    let attached = !wall && st.state.prop("attached") == "true";
+    for (part, visible) in [
+        ("stick", !wall),
+        ("plank", wall),
+        ("vChains", attached),
+        ("normalChains", !attached),
+    ] {
+        if let Some(id) = model.find(part) {
+            parts[id].visible = visible;
+        }
+    }
+}
+
+fn board_transform(st: &BeState) -> Transform {
+    let hanging = st.kind == BlockEntityKind::HangingSign;
+    let ((translation, rotation), scale) = match hanging {
+        true => (hanging_base(st), 1.0),
+        false => (plain_base(st), 2.0 / 3.0),
+    };
+    Transform {
+        translation,
+        rotation,
+        scale: Vec3::new(scale, -scale, -scale),
+    }
 }
 
 pub const WOODS: &[&str] = &[
@@ -202,6 +272,31 @@ mod tests {
         assert_eq!(wood_type("dark_oak_wall_sign"), "dark_oak");
         assert_eq!(wood_type("pale_oak_hanging_sign"), "pale_oak");
         assert_eq!(wood_type("crimson_wall_hanging_sign"), "crimson");
+    }
+
+    #[test]
+    fn a_modded_sign_s_board_stands_or_hangs_on_a_wall() {
+        let st = |block: &str, props: &[(&str, &str)]| {
+            let mut st = super::super::test_state(block, props);
+            let state = std::sync::Arc::get_mut(&mut st.state).unwrap();
+            state.look = Some(std::sync::Arc::new(crate::entities::dumped::test_sign()));
+            st
+        };
+        let standing = st("wood:ash_sign", &[("rotation", "0")]);
+        let wall = st("wood:ash_wall_sign", &[("facing", "south")]);
+        assert_eq!(board_texture(&standing), "entity/chest/normal");
+        let model = crate::entities::geom::bake(&board_layer(&standing));
+        for (st, post) in [(&standing, true), (&wall, false)] {
+            let mut parts = model.rest_pose();
+            board_setup(&model, &mut parts, st);
+            assert_eq!(parts[model.id("stick")].visible, post);
+        }
+        // The post's foot, 12 pixels down the model, meets the ground.
+        let foot = board_transform(&standing).transform_point(Vec3::new(0.0, 0.75, 0.0));
+        assert!(foot.abs_diff_eq(Vec3::new(0.5, 0.0, 0.5), 1e-5), "{foot}");
+        // A plain board can't serve a hanging sign, nor vanilla's none.
+        assert!(board_key(&st("wood:ash_hanging_sign", &[])).is_none());
+        assert!(board_key(&super::super::test_state("oak_sign", &[])).is_none());
     }
 
     #[test]
