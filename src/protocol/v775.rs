@@ -286,6 +286,7 @@ fn level_chunk(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
                 i32::from(i16::from_be_bytes([head[1], head[2]])),
                 z * 16 + i32::from(head[0] & 15),
             ];
+            crate::blockentities::feed::on_modded_block_entity(pos, &name, tag);
             crate::modapi::store::on_block_entity(pos, name, tag);
             continue;
         }
@@ -336,6 +337,7 @@ fn block_entity_data(ids: &Ids, body: &[u8]) -> Option<Rewritten> {
             ((packed << 52) >> 52) as i32,
             ((packed << 26) >> 38) as i32,
         ];
+        crate::blockentities::feed::on_modded_block_entity(pos, &name, r.rest());
         crate::modapi::store::on_block_entity(pos, name, r.rest());
         return Some(Rewritten::Drop);
     }

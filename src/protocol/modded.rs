@@ -68,7 +68,8 @@ mod tests {
     #[test]
     fn a_modded_block_has_no_properties_and_holds_no_fluid() {
         use azalea::block::fluid_state::{FluidKind, FluidState};
-        let modded = BlockState::from_network(BlockState::MAX_STATE as u32 + 3015);
+        // Clear of the ids `blocks::modded_fluids` tests install fluids at.
+        let modded = BlockState::from_network(BlockState::MAX_STATE as u32 + 9015);
         assert_eq!(
             modded.property::<azalea::block::properties::Waterlogged>(),
             None

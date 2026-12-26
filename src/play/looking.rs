@@ -82,20 +82,7 @@ fn player_view(
     let inventory = bot
         .component::<azalea::entity::inventory::Inventory>()
         .ok()?;
-    let item = |stack: &azalea_inventory::ItemStack| match stack {
-        azalea_inventory::ItemStack::Present(d) => {
-            let id = crate::items::stack_id(d);
-            Some(torch_mod_api::ItemView {
-                item: if id.contains(':') {
-                    id.to_owned()
-                } else {
-                    format!("minecraft:{id}")
-                },
-                count: d.count.max(0) as u32,
-            })
-        }
-        azalea_inventory::ItemStack::Empty => None,
-    };
+    let item = crate::modapi::item_view;
     let at = |v: &azalea_core::position::Vec3| [v.x, v.y, v.z];
     let hit = match hit {
         Some(HitResult::Block(h)) if !h.miss => Some(torch_mod_api::Hit::Block {

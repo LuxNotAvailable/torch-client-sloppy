@@ -1149,6 +1149,7 @@ fn session_state(world: &WorldHolder, shared: &Arc<SharedMutex>, packet: &Client
                     if let Some(i) = (bit < crate::entities::state::glint_bit::BODY)
                         .then(|| bit.trailing_zeros() as usize)
                     {
+                        entry.armor_dyes[i] = crate::play::inventory_bridge::dye_of(stack);
                         entry.armor_trims[i] = match stack {
                             azalea_inventory::ItemStack::Present(d) => {
                                 crate::play::inventory_bridge::armor_trim(
@@ -1406,6 +1407,8 @@ fn level_lifecycle(world: &WorldHolder, shared: &Arc<SharedMutex>, packet: &Clie
             worldsync::reset_level(shared);
         }
         ClientboundGamePacket::Login(p) => {
+            // A new server (a join or a proxy's switch), unlike Respawn.
+            crate::modapi::reset_plugins();
             crate::items::dispatch::set_death(global_pos(p.common.last_death_location.as_ref()));
             worldsync::set_dimension(world, &p.common);
             crate::client::post_effects::set([]);

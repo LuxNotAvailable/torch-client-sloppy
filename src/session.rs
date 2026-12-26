@@ -578,6 +578,20 @@ pub enum ParticleEmit {
     Level(LevelParticle),
     Event(LevelEventEmit),
     Explosion(ExplosionEmit),
+    /// A mod's particle type, which azalea's `Particle` can't name.
+    Modded(ModdedParticle),
+}
+
+/// A 1.21.1 `level_particles` of a mod's type; its options are dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModdedParticle {
+    /// The synced registry name (`create:steam_jet`).
+    pub name: String,
+    pub pos: [f64; 3],
+    pub dist: [f32; 3],
+    pub speed: f32,
+    pub count: u32,
+    pub override_limiter: bool,
 }
 
 pub const MAX_EXPLOSION_BLOCK_PARTICLES: usize = 16;
@@ -683,6 +697,10 @@ pub struct SlotStack {
     pub model_data: Option<Box<crate::items::dispatch::ModelData>>,
     /// `bundle_contents`, when the item has it.
     pub bundle: Option<Box<BundleView>>,
+    /// Its attribute modifiers' tooltip lines (`attribute_modifiers`).
+    pub modifiers: Option<Box<[crate::gui::tooltip::Modifier]>>,
+    /// A plugin's tints for this stack, when not the item's own.
+    pub tints: Option<Box<[u32]>>,
 }
 
 /// A bundle's contents, newest first, and `BundleContents.weight`.
@@ -739,6 +757,9 @@ impl SlotStack {
             return Cow::Owned(crate::blockentities::banner::model_key(self.item, layers));
         }
 
+        if let Some(tints) = &self.tints {
+            return Cow::Owned(crate::items::modded::tints_key(self.item, tints));
+        }
         match &self.potion {
             Some(contents) if potions::is_potion_item(self.item) => {
                 Cow::Owned(potions::tint_key(self.item, contents.color()))

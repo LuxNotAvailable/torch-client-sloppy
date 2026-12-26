@@ -60,6 +60,15 @@ pub(crate) fn armor_trim(
     ))
 }
 
+/// A stack's own `dyed_color` (RGB), for dyeable armour.
+pub(crate) fn dye_of(stack: &ItemStack) -> Option<u32> {
+    let ItemStack::Present(data) = stack else {
+        return None;
+    };
+    let dyed = data.get_component::<azalea_inventory::components::DyedColor>()?;
+    Some(dyed.rgb as u32 & 0xFF_FFFF)
+}
+
 pub(crate) fn has_glint(data: &azalea_inventory::ItemStackData) -> bool {
     use azalea_inventory::components as comp;
     match data.get_component::<comp::EnchantmentGlintOverride>() {
@@ -96,6 +105,12 @@ pub(crate) fn slot_stack(
     use azalea_buf::AzBuf;
     use azalea_inventory::components as comp;
 
+    let ItemStack::Present(data) = stack else {
+        return SlotStack::default();
+    };
+    // Mods' values riding in custom_data aren't the server's: never shown.
+    let clean = crate::protocol::without_mod_values(data).map(ItemStack::Present);
+    let stack = clean.as_ref().unwrap_or(stack);
     let ItemStack::Present(data) = stack else {
         return SlotStack::default();
     };
@@ -201,6 +216,8 @@ pub(crate) fn slot_stack(
         banner_layers: banner_layers(data, registries),
         book: book(data).map(Box::new),
         glint: has_glint(data),
+        modifiers: crate::gui::tooltip::modifiers(data),
+        tints: crate::modapi::stack_tints(stack),
         model_data: model_data(data, registries).map(Box::new),
         bundle: data.get_component::<comp::BundleContents>().map(|b| {
             Box::new(crate::session::BundleView {
@@ -251,6 +268,8 @@ fn model_data(
     registries: Option<&azalea_core::registry_holder::RegistryHolder>,
 ) -> Option<crate::items::dispatch::ModelData> {
     use azalea_inventory::components as comp;
+    let clean = crate::protocol::without_mod_values(data);
+    let data = clean.as_ref().unwrap_or(data);
     let mut out = crate::items::dispatch::ModelData::default();
     if let Some(cmd) = data.get_component::<comp::CustomModelData>() {
         out.cmd_floats = cmd.floats.clone();

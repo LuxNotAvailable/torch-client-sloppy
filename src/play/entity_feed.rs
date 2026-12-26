@@ -744,6 +744,12 @@ pub(crate) fn collect_entities(
                 fresh: false,
             };
         }
+        // A modded entity: its health, baby flag and variant come through
+        // the mod API.
+        let dumped = (kind == EntityKind::Marker)
+            .then(|| entities::dumped::of_entity(id))
+            .flatten()
+            .map(|e| (e, crate::modapi::entity_data(id)));
         let living = is_living(kind);
         let pose = eref
             .get_component::<azalea::entity::Pose>()
@@ -755,9 +761,13 @@ pub(crate) fn collect_entities(
         let health = if living {
             meta::<metadata::Health>(eref).unwrap_or(1.0)
         } else {
-            1.0
+            dumped.as_ref().map_or(1.0, |(e, data)| e.health(data))
         };
-        let mut shared = crate::entities::state::ExtrasShared::default();
+        let mut shared = crate::entities::state::ExtrasShared {
+            is_baby: dumped.as_ref().is_some_and(|(e, data)| e.is_baby(data)),
+            ..Default::default()
+        };
+        shared.look.modded = dumped.as_ref().map_or(0, |(e, data)| e.look(data));
 
         if living {
             shared.is_baby = flag::<metadata::AbstractAgeableBaby>(eref)
@@ -1101,6 +1111,7 @@ pub(crate) fn collect_entities(
         shared.equipment.body_block = worn.body_block;
         shared.equipment.armor_glint = worn.armor_glint;
         shared.equipment.armor_trims = worn.armor_trims;
+        shared.equipment.armor_dyes = worn.armor_dyes;
         if living {
             shared.equipment.left_handed = flag::<metadata::LeftHanded>(eref);
         }
@@ -1256,7 +1267,7 @@ pub(crate) fn collect_entities(
             y_rot,
             head_rot: heads.get(&id).copied(),
             x_rot,
-            is_living: eref.get_component::<metadata::Health>().is_some(),
+            is_living: dumped.is_some() || eref.get_component::<metadata::Health>().is_some(),
             pose,
             dead: health <= 0.0,
             is_in_water: false,

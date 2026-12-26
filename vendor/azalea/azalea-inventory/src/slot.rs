@@ -143,6 +143,12 @@ pub struct ItemStackData {
     pub modded_kind: Option<std::num::NonZeroU32>,
 }
 
+/// A modded item's default components by its raw id, set by the client
+/// (they're in its mod packages); `None` falls back to the stand-in's.
+pub static MODDED_DEFAULTS: std::sync::OnceLock<
+    fn(u32) -> Option<std::sync::Arc<DataComponentPatch>>,
+> = std::sync::OnceLock::new();
+
 /// Reads an item id, keeping one this client doesn't know (a modded item)
 /// as [`ItemKind::Barrier`] with its raw id, rather than failing the packet.
 pub fn read_item_kind(
@@ -197,6 +203,13 @@ impl ItemStackData {
     pub fn get_component<'a, T: components::DataComponentTrait>(&'a self) -> Option<Cow<'a, T>> {
         if let Some(c) = self.component_patch.get::<T>() {
             Some(Cow::Borrowed(c))
+        } else if let Some(c) = self
+            .modded_kind
+            .and_then(|raw| MODDED_DEFAULTS.get()?(raw.get()))
+            .and_then(|defaults| defaults.get::<T>().cloned())
+        {
+            // A modded item's defaults come from the client's packages, not its stand-in's.
+            Some(Cow::Owned(c))
         } else {
             get_default_component::<T>(self.kind).map(|c| Cow::Owned(c))
         }

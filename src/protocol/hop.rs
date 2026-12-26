@@ -1036,7 +1036,8 @@ pub(super) fn update_tags(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
             for _ in 0..entries {
                 let id = r.varint()?;
                 match space {
-                    Some(space) => moved.extend(ids.to_native.map(space, id)),
+                    // `shifted`: a mod's entries (past vanilla's ids) stay, renumbered.
+                    Some(space) => moved.extend(shifted(ids, space, id)),
                     None => moved.push(id),
                 }
             }

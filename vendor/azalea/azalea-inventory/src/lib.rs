@@ -10,7 +10,8 @@ use std::ops::{Deref, DerefMut, RangeInclusive};
 
 use azalea_inventory_macros::declare_menus;
 pub use slot::{
-    DataComponentPatch, ItemStack, ItemStackData, UntrustedItemStack, read_item_kind, write_item_kind,
+    DataComponentPatch, ItemStack, ItemStackData, MODDED_DEFAULTS, UntrustedItemStack, read_item_kind,
+    write_item_kind,
 };
 
 #[derive(Clone, Debug)]

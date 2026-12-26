@@ -579,6 +579,10 @@ fn reset_session_side_tables(blocking: bool) {
     crate::client::bus::reset();
     crate::play::event_particles::reset();
     crate::util::particles::reset_fireworks();
+    crate::session::LATE_PARTICLE_EMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     crate::items::dispatch::reset();
     crate::gui::op_blocks::reset();
     crate::gui::social::reset();

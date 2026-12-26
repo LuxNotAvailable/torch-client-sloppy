@@ -292,9 +292,11 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
         let menu_slots: Arc<[SlotStack]> = bot
             .menu()
             .map(|menu| {
-                caches
-                    .menu
-                    .convert(&menu.slots(), registries, advanced_tooltips)
+                let slots = menu.slots();
+                let out = caches.menu.convert(&slots, registries, advanced_tooltips);
+                // Mod screens and keys read the stacks' components.
+                crate::modapi::screens::set_menu(slots);
+                out
             })
             .unwrap_or_default();
         let inventory = bot.component::<azalea::entity::inventory::Inventory>();
@@ -319,6 +321,11 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
                     crate::play::inventory_bridge::armor_trim(d, r)
                 }
                 _ => None,
+            }),
+            dyes: std::array::from_fn(|i| {
+                player_slots
+                    .get(5 + i)
+                    .and_then(crate::play::inventory_bridge::dye_of)
             }),
         };
         let carried = inventory
@@ -1729,6 +1736,7 @@ fn collect_other_players(bot: &Client) -> (Vec<OtherPlayerInfo>, HashSet<i32>) {
                     worn: [worn.helmet, worn.chestplate, worn.leggings, worn.boots],
                     glint: worn.armor_glint & 0xF,
                     trims: worn.armor_trims,
+                    dyes: worn.armor_dyes,
                 },
                 using_offhand: eref
                     .get_component::<metadata::AbstractLivingUsingOffhand>()
@@ -1876,6 +1884,7 @@ fn tick_local_anim(
                     variant: {
                         let key = st.model_key();
                         (key != st.item && key.contains('@')
+                            || st.tints.is_some()
                             || st
                                 .model_data
                                 .as_ref()
@@ -2016,8 +2025,11 @@ pub(crate) fn held_item(stack: &ItemStack) -> crate::scene::HeldItem {
         map_id: data.get_component::<comp::MapId>().map(|m| m.id),
         layers: None,
         glint: crate::play::inventory_bridge::has_glint(data),
-        // Custom model data, trims, a loaded crossbow: the stack's variant.
-        variant: crate::play::inventory_bridge::variant_key(data),
+        // A plugin's per-stack tints, else custom model data, trims, a
+        // loaded crossbow: the stack's variant.
+        variant: crate::modapi::stack_tints(stack)
+            .map(|t| std::sync::Arc::from(crate::items::modded::tints_key(id, &t)))
+            .or_else(|| crate::play::inventory_bridge::variant_key(data)),
     }
 }
 

@@ -1,0 +1,223 @@
+{
+ "createdieselgenerators:entity_filter_matched_attributes": {
+  "list": {
+   "record": [
+    {
+     "record": [
+      "string",
+      "nbt"
+     ]
+    },
+    "bool"
+   ]
+  }
+ },
+ "createdieselgenerators:fluid_contents": "fluid",
+ "createdieselgenerators:lighter_state": "varlong",
+ "createdieselgenerators:mold_type": "string",
+ "createdieselgenerators:oil_scanner_progress": "varint",
+ "createdieselgenerators:oil_scanner_state": "varint",
+ "createdieselgenerators:processing_item": {
+  "record": [
+   "stack"
+  ]
+ },
+ "createdieselgenerators:tracks": {
+  "record": [
+   "string",
+   "varint"
+  ]
+ },
+ "sophisticatedbackpacks:columns_taken": "int",
+ "sophisticatedbackpacks:filter_by_inventory": "bool",
+ "sophisticatedbackpacks:inventory_order": "varint",
+ "sophisticatedbackpacks:item_name": "string",
+ "sophisticatedbackpacks:linked_mob_catcher": "bool",
+ "sophisticatedbackpacks:loot_factor": "float",
+ "sophisticatedbackpacks:loot_table": "string",
+ "sophisticatedbackpacks:should_swap_weapon": "bool",
+ "sophisticatedbackpacks:target_slots": {
+  "map": [
+   "int",
+   "varint"
+  ],
+  "count": "int"
+ },
+ "sophisticatedbackpacks:template_location": "string",
+ "sophisticatedbackpacks:tool_swap_mode": "varint",
+ "sophisticatedcore:accent_color": "int",
+ "sophisticatedcore:alchemy_filter_attributes": {
+  "list": {
+   "record": [
+    "stack",
+    "varint",
+    "float"
+   ]
+  }
+ },
+ "sophisticatedcore:automation_direction": "varint",
+ "sophisticatedcore:burn_time_finish": "varlong",
+ "sophisticatedcore:burn_time_total": "int",
+ "sophisticatedcore:compact_non_uncraftable": "bool",
+ "sophisticatedcore:cook_time_finish": "varlong",
+ "sophisticatedcore:cook_time_total": "int",
+ "sophisticatedcore:cooking_inventory": {
+  "list": "stack"
+ },
+ "sophisticatedcore:direction": "varint",
+ "sophisticatedcore:disc_finish_time": "varlong",
+ "sophisticatedcore:disc_slot_active": "int",
+ "sophisticatedcore:enabled": "bool",
+ "sophisticatedcore:ender_link_pending_craft": {
+  "record": [
+   "string",
+   {
+    "optional": {
+     "record": [
+      "long",
+      "long"
+     ]
+    }
+   }
+  ]
+ },
+ "sophisticatedcore:ender_linker_target": {
+  "record": [
+   {
+    "record": [
+     "long",
+     "long"
+    ]
+   },
+   "nbt"
+  ]
+ },
+ "sophisticatedcore:energy_stored": "int",
+ "sophisticatedcore:entity_match": "varint",
+ "sophisticatedcore:feed_at_hunger_level": "varint",
+ "sophisticatedcore:feed_immediately_when_hurt": "bool",
+ "sophisticatedcore:filter_attributes": {
+  "record": [
+   {
+    "list": "string",
+    "count": "int"
+   },
+   "bool",
+   "bool",
+   "bool",
+   "varint",
+   "bool",
+   {
+    "list": "stack"
+   },
+   "bool",
+   "bool"
+  ]
+ },
+ "sophisticatedcore:fluid_contents": "fluid",
+ "sophisticatedcore:fluid_filters": {
+  "list": "fluid"
+ },
+ "sophisticatedcore:fuel_filter_attributes": {
+  "record": [
+   {
+    "list": "string",
+    "count": "int"
+   },
+   "bool",
+   "bool",
+   "bool",
+   "varint",
+   "bool",
+   {
+    "list": "stack"
+   },
+   "bool",
+   "bool"
+  ]
+ },
+ "sophisticatedcore:input_filter_attributes": {
+  "record": [
+   {
+    "list": "string",
+    "count": "int"
+   },
+   "bool",
+   "bool",
+   "bool",
+   "varint",
+   "bool",
+   {
+    "list": "stack"
+   },
+   "bool",
+   "bool"
+  ]
+ },
+ "sophisticatedcore:input_item": "stack",
+ "sophisticatedcore:interact_with_fluid_handler": "bool",
+ "sophisticatedcore:interact_with_hand": "bool",
+ "sophisticatedcore:interact_with_world": "bool",
+ "sophisticatedcore:is_cooking": "bool",
+ "sophisticatedcore:is_input": "bool",
+ "sophisticatedcore:is_playing": "bool",
+ "sophisticatedcore:lenient_container": {
+  "list": "stack"
+ },
+ "sophisticatedcore:level": "int",
+ "sophisticatedcore:levels_to_store": "int",
+ "sophisticatedcore:levels_to_take": "int",
+ "sophisticatedcore:linked_storage_endpoint": {
+  "record": [
+   {
+    "record": [
+     "long",
+     "long"
+    ]
+   },
+   {
+    "record": [
+     "long",
+     "long"
+    ]
+   }
+  ]
+ },
+ "sophisticatedcore:linked_storage_primary_endpoint": "bool",
+ "sophisticatedcore:linked_storage_render_revision": "varlong",
+ "sophisticatedcore:main_color": "int",
+ "sophisticatedcore:match_all_effects": "bool",
+ "sophisticatedcore:match_effect_amplifier": "bool",
+ "sophisticatedcore:match_effect_duration": "bool",
+ "sophisticatedcore:mend_items": "bool",
+ "sophisticatedcore:number_of_inventory_slots": "int",
+ "sophisticatedcore:number_of_upgrade_slots": "int",
+ "sophisticatedcore:open_tab_id": "int",
+ "sophisticatedcore:pickup_items": "bool",
+ "sophisticatedcore:pickup_xp": "bool",
+ "sophisticatedcore:recipe_id": "string",
+ "sophisticatedcore:recipes_used": {
+  "map": [
+   "string",
+   "int"
+  ]
+ },
+ "sophisticatedcore:refill_crafting_grid": "bool",
+ "sophisticatedcore:refill_input": "bool",
+ "sophisticatedcore:render_info_tag": "nbt",
+ "sophisticatedcore:repeat_mode": "varint",
+ "sophisticatedcore:result_item": "stack",
+ "sophisticatedcore:shift_click_into_storage": "bool",
+ "sophisticatedcore:should_void_overflow": "bool",
+ "sophisticatedcore:should_work_in_gui": "bool",
+ "sophisticatedcore:shuffle": "bool",
+ "sophisticatedcore:sort_by": "varint",
+ "sophisticatedcore:storage_uuid": {
+  "record": [
+   "long",
+   "long"
+  ]
+ },
+ "sophisticatedcore:stored_xp": "float",
+ "sophisticatedcore:void_type": "varint"
+}

@@ -19,6 +19,7 @@ mod v775;
 pub(crate) mod version;
 pub(crate) mod wire;
 
+pub(crate) use v767_items::{MOD_VALUES, without_mod_values};
 pub(crate) use version::joinable;
 
 use std::collections::HashMap;
@@ -327,6 +328,26 @@ pub(crate) fn wire_registry_name(
         .unwrap()
         .get(&registry)
         .map(|ids| ids.get(&id).cloned())
+}
+
+/// The server's synced `registry` by this session's ids (a mod's entries
+/// shifted past vanilla's, as packets carry them): what its tag ids name.
+pub(crate) fn native_names(registry: registries::RegistryId) -> HashMap<u32, String> {
+    let Some(space) = registry.id_space() else {
+        return HashMap::new();
+    };
+    let protocol = session();
+    WIRE_IDS
+        .read()
+        .unwrap()
+        .get(&registry)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, name)| {
+            let native = hop::native_registry_id(protocol, space, i32::try_from(*id).ok()?)?;
+            Some((u32::try_from(native).ok()?, name.clone()))
+        })
+        .collect()
 }
 
 /// `wire_registry_name` undone: the server's id for `name`.

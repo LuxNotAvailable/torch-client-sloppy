@@ -95,7 +95,7 @@ impl Reader<'_> {
         self.skip_nbt_payload(kind, 0)
     }
 
-    fn skip_nbt_payload(&mut self, kind: u8, depth: usize) -> Option<()> {
+    pub(crate) fn skip_nbt_payload(&mut self, kind: u8, depth: usize) -> Option<()> {
         if depth > NBT_MAX_DEPTH {
             return None;
         }

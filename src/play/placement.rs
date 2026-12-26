@@ -366,15 +366,23 @@ pub fn predict_bucket_fill(
 
 fn fluid_replaceable(state: BlockState) -> bool {
     let kind = state.as_block_kind();
-    kind == BlockKind::Water || kind == BlockKind::Lava || REPLACEABLE.contains(&kind)
+    kind == BlockKind::Water || kind == BlockKind::Lava || can_be_replaced(state)
 }
 
 fn replaceable(state: BlockState, item_block: BlockKind) -> Option<bool> {
     let kind = state.as_block_kind();
-    if kind == item_block && !state.is_collision_shape_full() {
+    if state.is_vanilla() && kind == item_block && !state.is_collision_shape_full() {
         return None;
     }
-    Some(REPLACEABLE.contains(&kind))
+    Some(can_be_replaced(state))
+}
+
+/// `canBeReplaced`: a modded state's from its package.
+fn can_be_replaced(state: BlockState) -> bool {
+    if state.is_vanilla() {
+        return REPLACEABLE.contains(&state.as_block_kind());
+    }
+    crate::blocks::modded::with_state(state.id(), |s| s.fact.replaceable).unwrap_or(false)
 }
 
 pub(crate) fn has_use_interaction(state: BlockState) -> bool {

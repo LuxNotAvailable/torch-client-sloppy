@@ -73,7 +73,7 @@ pub(super) const SPEC: HopSpec = HopSpec {
         (Phase::Game, "block_entity_data", body!(block_entity_data)),
         (Phase::Game, "set_time", body!(set_time)),
         (Phase::Game, "cooldown", body!(cooldown)),
-        (Phase::Game, "level_particles", body!(level_particles)),
+        (Phase::Game, "level_particles", level_particles),
         (Phase::Game, "explode", body!(explode)),
         (Phase::Game, "set_player_team", body!(set_player_team)),
         (Phase::Game, "update_recipes", body!(update_recipes)),
@@ -1228,15 +1228,55 @@ fn cooldown(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
     Some(out.into())
 }
 
-/// 1.21.4 added "always show" after "override limiter".
-fn level_particles(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
+/// 1.21.4 added "always show" after "override limiter". A mod's particle
+/// goes to the client's own queue (`ModdedParticle`) instead.
+fn level_particles(ids: &Ids, body: &[u8]) -> Option<Rewritten> {
+    if let Some(modded) = modded_particle(body) {
+        crate::session::push_late_particle_emit(crate::session::ParticleEmit::Modded(modded));
+        return Some(Rewritten::Drop);
+    }
     let mut r = Reader::new(body);
     let mut out = Vec::with_capacity(body.len() + 4);
     copy(&mut r, &mut out, 1)?;
     out.push(0);
     copy(&mut r, &mut out, 3 * 8 + 4 * 4 + 4)?;
     particle(ids, &mut r, &mut out)?;
-    Some(out.into())
+    Some(Rewritten::Body(out.into()))
+}
+
+/// A `level_particles` whose type the server's synced registry names
+/// outside `minecraft`. Its options are the packet's rest, in a shape only
+/// the mod knows: the frame bounds them, so skipping them can't desync.
+fn modded_particle(body: &[u8]) -> Option<crate::session::ModdedParticle> {
+    let mut r = Reader::new(body);
+    let override_limiter = r.u8()? != 0;
+    let mut pos = [0.0; 3];
+    for v in &mut pos {
+        *v = f64::from_bits(r.u64()?);
+    }
+    let dist = [f32(&mut r)?, f32(&mut r)?, f32(&mut r)?];
+    let speed = f32(&mut r)?;
+    let count = r.i32()?.max(0) as u32;
+    let id = u32::try_from(r.varint()?).ok()?;
+    // Vanilla's ids come first in a NeoForge sync, so these are vanilla's.
+    if particle_names().get(id as usize).is_some() {
+        return None;
+    }
+    let name = crate::protocol::wire_registry_name(
+        crate::protocol::registries::RegistryId::ParticleType,
+        id,
+    )??;
+    if name.starts_with("minecraft:") {
+        return None;
+    }
+    Some(crate::session::ModdedParticle {
+        name,
+        pos,
+        dist,
+        speed,
+        count,
+        override_limiter,
+    })
 }
 
 fn particle_names() -> &'static [String] {
@@ -1316,20 +1356,60 @@ fn explode(ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
         out.extend_from_slice(&f64::from(k).to_be_bytes());
     }
     let interaction = r.varint()?;
-    let mut small = Vec::new();
-    particle(ids, &mut r, &mut small)?;
-    let mut large = Vec::new();
-    particle(ids, &mut r, &mut large)?;
     // As 1.21.1's client chose: large past power 2 unless nothing broke
     // (`BlockInteraction.KEEP` is 0).
-    out.extend_from_slice(if power >= 2.0 && interaction != 0 {
-        &large
-    } else {
-        &small
-    });
-    hop::sound_holder(ids, &mut r, &mut out)?;
+    let large = power >= 2.0 && interaction != 0;
+    let head = out.len();
+    if explosion_tail(ids, &mut r, &mut out, large).is_none() {
+        // A mod's particle whose options didn't line up: vanilla's particle
+        // and sound, so the knockback still lands.
+        out.truncate(head);
+        stand_in_particle(ids, &mut out, large)?;
+        let sound = "minecraft:entity.generic.explode";
+        write_varint(&mut out, 0);
+        write_varint(&mut out, sound.len() as i32);
+        out.extend_from_slice(sound.as_bytes());
+        out.push(0);
+    }
     write_varint(&mut out, 0);
     Some(out.into())
+}
+
+/// The two particles (the chosen one written) and the sound. A mod's
+/// particle becomes vanilla's, its options taken as none (a simple
+/// particle type); then the packet must read to its end, or it's `None`.
+fn explosion_tail(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>, large: bool) -> Option<()> {
+    let mut chosen = Vec::new();
+    let mut stood_in = false;
+    for slot in [false, true] {
+        let mut bytes = Vec::new();
+        let id = Reader::new(r.rest()).varint()?;
+        if particle_names().get(usize::try_from(id).ok()?).is_some() {
+            particle(ids, r, &mut bytes)?;
+        } else {
+            r.varint()?;
+            stand_in_particle(ids, &mut bytes, slot)?;
+            stood_in = true;
+        }
+        if slot == large {
+            chosen = bytes;
+        }
+    }
+    out.extend_from_slice(&chosen);
+    hop::sound_holder(ids, r, out)?;
+    (!stood_in || r.remaining() == 0).then_some(())
+}
+
+/// Vanilla's small or large explosion particle (no options).
+fn stand_in_particle(ids: &Ids, out: &mut Vec<u8>, large: bool) -> Option<()> {
+    let name = if large {
+        "minecraft:explosion_emitter"
+    } else {
+        "minecraft:explosion"
+    };
+    let old = particle_names().iter().position(|n| n == name)?;
+    write_varint(out, hop::shifted(ids, IdSpace::ParticleType, old as i32)?);
+    Some(())
 }
 
 /// Name-tag visibility and collision went from names to ids (1.21.5).
@@ -1369,8 +1449,10 @@ fn set_player_team(_ids: &Ids, body: &[u8]) -> Option<Box<[u8]>> {
 }
 
 /// 1.21.1 sent every recipe; 1.21.2 sends the property sets and stonecutter
-/// recipes the client predicts with. Recipes aren't translated yet, so both
-/// arrive empty.
+/// recipes the client predicts with. Both arrive empty: a mod's recipe type
+/// writes itself with no length, so the list can't be read past the first
+/// one. The recipe viewer reads packages' recipes and the server's item tags
+/// instead (`items::recipe_index`); a server datapack's recipes don't show.
 fn update_recipes(_ids: &Ids, _body: &[u8]) -> Option<Box<[u8]>> {
     Some(vec![0, 0].into())
 }
@@ -2734,6 +2816,7 @@ mod tests {
     fn backpacks_slots_read_to_their_end() {
         let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
         server_components();
+        super::super::v767_items::use_test_shapes();
         for (what, dump, slots) in [
             ("gold", include_str!("data/test-gold-backpack.hex"), 131),
             (
@@ -2755,6 +2838,133 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{what} slot {i} at byte {at}: {e:?}"));
             }
             assert_eq!(r.remaining(), 0, "{what}: the cursor ends the packet");
+        }
+    }
+
+    #[test]
+    fn a_mods_component_values_reach_plugins() {
+        use azalea_protocol::packets::game::c_container_set_content::ClientboundContainerSetContent;
+        let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        server_components();
+        super::super::v767_items::use_test_shapes();
+        let vanilla: Vec<String> =
+            serde_json::from_str(include_str!("data/data_component_type-1.21.1.json")).unwrap();
+        let custom_data = vanilla
+            .iter()
+            .position(|n| n == "minecraft:custom_data")
+            .unwrap() as u8;
+        // `sophisticatedcore:main_color` (88): an int.
+        let colour = [88, 0x00, 0xFF, 0x00, 0x00];
+        let mut plain = vec![1];
+        write_varint(&mut plain, STONE_1_21_1);
+        plain.extend_from_slice(&[1, 0]);
+        plain.extend_from_slice(&colour);
+        // The same with the server's own custom data beside it.
+        let mut tagged = vec![1];
+        write_varint(&mut tagged, STONE_1_21_1);
+        tagged.extend_from_slice(&[2, 0, custom_data, 10, 8, 0, 1, b'a', 0, 1, b'b', 0]);
+        tagged.extend_from_slice(&colour);
+        let packet: ClientboundContainerSetContent =
+            through("container_set_content", &set_content(&[plain, tagged]));
+        let plain = crate::modapi::item_view(&packet.items[0]).unwrap();
+        assert_eq!(plain.components["sophisticatedcore:main_color"], 0xFF_0000);
+        assert!(plain.components.get("minecraft:custom_data").is_none());
+        let tagged = crate::modapi::item_view(&packet.items[1]).unwrap();
+        assert_eq!(tagged.components["sophisticatedcore:main_color"], 0xFF_0000);
+        let data = tagged.components["minecraft:custom_data"].to_string();
+        assert!(data.contains('a') && !data.contains("torch:"), "{data}");
+    }
+
+    /// A serverbound 26.3 packet as the 1.21.1 server gets it.
+    fn outgoing<
+        P: azalea_protocol::packets::Packet<azalea_protocol::packets::game::ServerboundGamePacket>,
+    >(
+        packet: P,
+    ) -> Box<[u8]> {
+        use azalea::connection::PacketTranslator as _;
+        use azalea_protocol::packets::ProtocolPacket as _;
+        let packet = packet.into_variant();
+        let mut raw = Vec::new();
+        write_varint(&mut raw, packet.id() as i32);
+        packet.write(&mut raw).unwrap();
+        let mut t = crate::protocol::hop::Translator::for_protocol(767).unwrap();
+        t.outbound(
+            azalea_protocol::packets::ConnectionProtocol::Game,
+            raw.into(),
+        )
+    }
+
+    /// Two stacks, one with a mod's value: what the client shows of them,
+    /// and what it sends back, is the same as without it.
+    #[test]
+    fn a_mods_values_never_reach_the_server_or_the_gui() {
+        use azalea_inventory::UntrustedItemStack;
+        use azalea_inventory::operations::ClickType;
+        use azalea_protocol::packets::game::c_container_set_content::ClientboundContainerSetContent;
+        use azalea_protocol::packets::game::s_container_click::{
+            HashedStack, ServerboundContainerClick,
+        };
+        use azalea_protocol::packets::game::s_set_creative_mode_slot::ServerboundSetCreativeModeSlot;
+        let _entities = ENTITY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        server_components();
+        super::super::v767_items::use_test_shapes();
+        let vanilla: Vec<String> =
+            serde_json::from_str(include_str!("data/data_component_type-1.21.1.json")).unwrap();
+        let custom_data = vanilla
+            .iter()
+            .position(|n| n == "minecraft:custom_data")
+            .unwrap() as u8;
+        let stone = |components: &[u8], n: u8| {
+            let mut s = vec![1];
+            write_varint(&mut s, STONE_1_21_1);
+            s.extend_from_slice(&[n, 0]);
+            s.extend_from_slice(components);
+            s
+        };
+        let colour = [88, 0x00, 0xFF, 0x00, 0x00];
+        let own = [custom_data, 10, 8, 0, 1, b'a', 0, 1, b'b', 0];
+        let packet: ClientboundContainerSetContent = through(
+            "container_set_content",
+            &set_content(&[
+                stone(&colour, 1),
+                stone(&[], 0),
+                stone(&[own.as_slice(), &colour].concat(), 2),
+                stone(&own, 1),
+            ]),
+        );
+        let registries = Default::default();
+        for pair in packet.items.chunks(2) {
+            let [with, without] = pair else {
+                unreachable!()
+            };
+            assert_ne!(with, without, "the values ride on the stack");
+            for advanced in [false, true] {
+                assert_eq!(
+                    crate::play::inventory_bridge::slot_stack(with, None, advanced),
+                    crate::play::inventory_bridge::slot_stack(without, None, advanced),
+                );
+            }
+            let click = |stack: &azalea_inventory::ItemStack| {
+                outgoing(ServerboundContainerClick {
+                    container_id: 0,
+                    state_id: 1,
+                    slot_num: 36,
+                    button_num: 0,
+                    click_type: ClickType::Pickup,
+                    changed_slots: [(36, HashedStack::from_item_stack(stack, &registries))]
+                        .into_iter()
+                        .collect(),
+                    carried_item: HashedStack::from_item_stack(stack, &registries),
+                })
+            };
+            assert_eq!(click(with), click(without));
+            let creative = |stack: &azalea_inventory::ItemStack| {
+                outgoing(ServerboundSetCreativeModeSlot {
+                    slot_num: 36,
+                    item_stack: UntrustedItemStack(stack.clone()),
+                })
+            };
+            assert_eq!(creative(with), creative(without));
         }
     }
 
@@ -2837,6 +3047,47 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_s_particle_is_named_by_its_sync_and_its_options_skipped() {
+        let modded = particle_names().len() as u32 + 7;
+        crate::protocol::native_snapshot(
+            crate::protocol::registries::RegistryId::ParticleType,
+            vec![(
+                modded,
+                azalea_registry::identifier::Identifier::new("create:steam_jet"),
+            )],
+        );
+        let mut body = vec![1];
+        for v in [1.5f64, 64.0, -2.0] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [0.5f32, 0.0, 0.25, 0.1] {
+            body.extend_from_slice(&v.to_be_bytes()); // spread, then speed
+        }
+        body.extend_from_slice(&4i32.to_be_bytes());
+        write_varint(&mut body, modded as i32);
+        body.extend_from_slice(&[0xFF; 13]); // options only the mod can read
+        let expected = crate::session::ModdedParticle {
+            name: "create:steam_jet".into(),
+            pos: [1.5, 64.0, -2.0],
+            dist: [0.5, 0.0, 0.25],
+            speed: 0.1,
+            count: 4,
+            override_limiter: true,
+        };
+        assert_eq!(modded_particle(&body), Some(expected.clone()));
+        assert!(matches!(
+            level_particles(Hop::v767().ids(), &body),
+            Some(Rewritten::Drop)
+        ));
+        let queued = crate::session::LATE_PARTICLE_EMITS.lock().unwrap();
+        assert!(
+            queued
+                .iter()
+                .any(|e| matches!(e, crate::session::ParticleEmit::Modded(m) if *m == expected))
+        );
+    }
+
+    #[test]
     fn a_frozen_day_time_reads_as_stopped() {
         use azalea_protocol::packets::game::c_set_time::ClientboundSetTime;
         let mut body = 100u64.to_be_bytes().to_vec();
@@ -2889,6 +3140,35 @@ mod tests {
         body.extend_from_slice(&[poof, poof]);
         body.push(1); // sound id 0, by registry
         let _: ClientboundExplode = through("explode", &body);
+    }
+
+    #[test]
+    fn an_explosion_with_a_mod_s_particle_keeps_its_knockback() {
+        use azalea_protocol::packets::game::c_explode::ClientboundExplode;
+        let modded = particle_names().len() as u8 + 3;
+        let body_with = |tail: &[u8]| {
+            let mut body = Vec::new();
+            for v in [1.0f64, 64.0, 2.0] {
+                body.extend_from_slice(&v.to_be_bytes());
+            }
+            body.extend_from_slice(&4f32.to_be_bytes());
+            body.push(0); // no blocks
+            for k in [0.5f32, 0.25, -0.5] {
+                body.extend_from_slice(&k.to_be_bytes());
+            }
+            body.push(1); // destroy: the large particle
+            body.extend_from_slice(tail);
+            body
+        };
+        // Both particles a mod's simple type: vanilla's stands in, the
+        // sound (id 0) is kept.
+        let simple: ClientboundExplode = through("explode", &body_with(&[modded, modded, 1]));
+        // Options this client can't bound: vanilla's sound too.
+        let odd: ClientboundExplode = through("explode", &body_with(&[modded, 7, 7, 7, modded, 1]));
+        for p in [simple, odd] {
+            let k = p.player_knockback.expect("knockback");
+            assert_eq!((k.x, k.y, k.z), (0.5, 0.25, -0.5));
+        }
     }
 
     #[test]

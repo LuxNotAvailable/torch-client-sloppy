@@ -81,6 +81,8 @@ pub struct Equipment {
     /// Enchanted armour, one `glint_bit` per slot.
     pub armor_glint: u8,
     pub armor_trims: [Option<crate::entities::render::humanoid::armor::Trim>; 4],
+    /// Each armour slot's own `dyed_color`.
+    pub armor_dyes: [Option<u32>; 4],
 }
 
 static EQUIPMENT: OnceLock<SideMutex<HashMap<i32, Equipment>>> = OnceLock::new();

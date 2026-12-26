@@ -14,12 +14,16 @@
 //! - shapes this walker can't carry (entity and block entity data, which
 //!   became typed; goat horns; inline holders) are read and dropped
 //!
-//! A component it can't read at all (a modded one) ends the walk: the stack
-//! keeps its item and count, and the caller stops reading its packet's
-//! stacks, since nothing marks where the unreadable bytes end.
+//! A mod's component is read by the wire shape its package dumped
+//! (`mod_component`) and left out. One with no shape ends the walk: the
+//! stack keeps its item and count, and the caller guesses its shape or
+//! stops reading its packet's stacks, since nothing marks where the
+//! unreadable bytes end.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use serde_json::Value;
 
 use super::hop::{self, Ids};
 use super::registries::RegistryId;
@@ -165,6 +169,24 @@ fn block_set(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Walk {
 /// walked. On `Err` a whole stack is still written: without its patch, or
 /// empty when even its item didn't read.
 pub(super) fn stack(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Walk {
+    // Stacks nest (containers, bundles, projectiles, mods' components): a
+    // hostile packet's few bytes a level would overflow the stack.
+    thread_local!(static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let depth = DEPTH.get();
+    if depth >= STACK_DEPTH {
+        write_varint(out, 0);
+        return Err(Unreadable::Malformed);
+    }
+    DEPTH.set(depth + 1);
+    let walked = nested_stack(ids, r, out);
+    DEPTH.set(depth);
+    walked
+}
+
+/// How deep stacks may nest in stacks.
+const STACK_DEPTH: usize = 64;
+
+fn nested_stack(ids: &Ids, r: &mut Reader, out: &mut Vec<u8>) -> Walk {
     let mut head = Vec::new();
     let read_head = |r: &mut Reader, head: &mut Vec<u8>| -> Result<bool, Unreadable> {
         let count = r.varint().need()?;
@@ -539,6 +561,7 @@ impl<'a> Search<'a, '_> {
                 let mut tooltip = next.tooltip.clone();
                 tooltip.hide |= own.hide;
                 tooltip.hidden.extend(own.hidden);
+                tooltip.mods.extend(own.mods);
                 Some(PatchTail {
                     entries,
                     gone: next.gone.clone(),
@@ -650,8 +673,15 @@ pub(super) fn creative_patch(r: &mut Reader, out: &mut Vec<u8>) -> Option<Vec<St
     for _ in 0..added {
         let id = r.varint()?;
         let len = r.count()?;
-        let body = r.take(len)?;
+        let mut body = std::borrow::Cow::Borrowed(r.take(len)?);
         let name = name_of(id);
+        if name.is_some_and(|n| n == "minecraft:custom_data") {
+            // Only the mods' values, which the server never sent.
+            let Some(kept) = strip_mods(&body) else {
+                continue;
+            };
+            body = kept.into();
+        }
         let back = name.and_then(|name| {
             let wire = wire_component_id(name)?;
             let mut bytes = body.to_vec();
@@ -686,11 +716,13 @@ pub(super) fn creative_patch(r: &mut Reader, out: &mut Vec<u8>) -> Option<Vec<St
     Some(dropped)
 }
 
-/// What `tooltip_display` should say, gathered over one patch.
+/// What `tooltip_display` should say, gathered over one patch, and the
+/// mods' component values read on the way (`carry_mods`).
 #[derive(Default, Clone)]
 struct Tooltip {
     hide: bool,
     hidden: Vec<&'static str>,
+    mods: Vec<(String, Value)>,
 }
 
 impl Tooltip {
@@ -752,6 +784,7 @@ fn write_patch(
         }
         entries.push((id, body));
     }
+    carry_mods(&mut entries, &tooltip.mods);
     write_varint(out, entries.len() as i32);
     write_varint(out, gone.len() as i32);
     for (id, body) in entries {
@@ -761,6 +794,112 @@ fn write_patch(
     for id in gone {
         write_varint(out, id);
     }
+}
+
+/// The `custom_data` key mods' component values ride under to plugins
+/// (`modapi::item_view`), as JSON text: azalea's stack has no slot for a
+/// component it doesn't know. Taken off again on the way back
+/// (`creative_patch`).
+pub(crate) const MOD_VALUES: &str = "torch:mod_components";
+
+/// `data` as the server sent it, when it carries `MOD_VALUES`: what the
+/// GUI shows, hashes and compares (component counts, `has_component`,
+/// NBT size), so the extra key never changes what the client says.
+pub(crate) fn without_mod_values(
+    data: &azalea_inventory::ItemStackData,
+) -> Option<azalea_inventory::ItemStackData> {
+    use azalea_inventory::components::CustomData;
+    use simdnbt::owned::{BaseNbt, Nbt};
+    let custom = data.component_patch.get::<CustomData>()?;
+    let simdnbt::owned::Nbt::Some(base) = &custom.nbt else {
+        return None;
+    };
+    base.string(MOD_VALUES)?;
+    let mut tag = base.clone().as_compound();
+    tag.remove(MOD_VALUES);
+    let mut clean = data.clone();
+    if tag.is_empty() {
+        clean
+            .component_patch
+            .remove_kind(azalea_registry::builtin::DataComponentKind::CustomData);
+        return Some(clean);
+    }
+    let nbt = Nbt::Some(BaseNbt::new(base.name().to_owned(), tag));
+    azalea_inventory::ItemStack::Present(clean)
+        .with_component(CustomData { nbt })
+        .as_present()
+        .cloned()
+}
+
+/// Adds `mods` to the patch's `custom_data` (made when it has none).
+fn carry_mods(entries: &mut Vec<(i32, Vec<u8>)>, mods: &[(String, Value)]) {
+    let Some(id) = native("minecraft:custom_data").filter(|_| !mods.is_empty()) else {
+        return;
+    };
+    let json: serde_json::Map<String, Value> = mods.iter().cloned().collect();
+    // Modified UTF-8 is ASCII-safe: escape the rest.
+    let mut text = String::new();
+    for c in Value::Object(json).to_string().chars() {
+        if c.is_ascii() {
+            text.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                text.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    let Ok(len) = u16::try_from(text.len()) else {
+        return;
+    };
+    let mut tag = vec![8];
+    tag.extend((MOD_VALUES.len() as u16).to_be_bytes());
+    tag.extend(MOD_VALUES.as_bytes());
+    tag.extend(len.to_be_bytes());
+    tag.extend(text.as_bytes());
+    match entries.iter_mut().find(|(i, _)| *i == id) {
+        Some((_, body)) if body.len() >= 2 && body[0] == 10 && body.last() == Some(&0) => {
+            let end = body.len() - 1;
+            body.splice(end..end, tag);
+        }
+        Some(_) => {}
+        None => {
+            let mut body = vec![10];
+            body.extend(tag);
+            body.push(0);
+            entries.push((id, body));
+        }
+    }
+}
+
+/// A `custom_data` body without `MOD_VALUES`; `None` when nothing else
+/// was in it (the server sent no `custom_data`). Unreadable, it's kept.
+fn strip_mods(body: &[u8]) -> Option<Vec<u8>> {
+    let strip = || -> Option<Option<Vec<u8>>> {
+        let mut r = Reader::new(body);
+        if r.u8()? != 10 {
+            return Some(Some(body.to_vec()));
+        }
+        let (mut out, mut found, mut kept) = (vec![10], false, 0);
+        loop {
+            let at = r.pos();
+            let kind = r.u8()?;
+            if kind == 0 {
+                break;
+            }
+            let len = u16::from_be_bytes(r.take(2)?.try_into().ok()?);
+            let name = r.take(len.into())?;
+            r.skip_nbt_payload(kind, 0)?;
+            if name == MOD_VALUES.as_bytes() {
+                found = true;
+            } else {
+                out.extend_from_slice(r.slice_from(at));
+                kept += 1;
+            }
+        }
+        out.push(0);
+        Some((!found || kept > 0).then_some(out))
+    };
+    strip().unwrap_or_else(|| Some(body.to_vec()))
 }
 
 /// An exact component predicate (a trade's cost): the components, each
@@ -1084,105 +1223,194 @@ fn component(
             holder(r, &mut Vec::new())?;
             Ok(None)
         }
-        other => mod_component(ids, other, r).map(|()| None),
+        other => {
+            let value = mod_component(ids, other, r)?;
+            tooltip.mods.push((other.to_owned(), value));
+            Ok(None)
+        }
     }
 }
 
-/// Mods' components whose network shapes their sources give: read and left
-/// out (this client has no such component). Guessing one of these misreads
-/// the stacks after it. Any other mod's is `Unknown`, for the caller to
-/// guess.
-fn mod_component(ids: &Ids, name: &str, r: &mut Reader) -> Walk {
+/// A mod's component, read by the wire shape its package dumped
+/// (`components.json`, docs/TORCHMOD_FORMAT.md) and left out of the patch
+/// (this client has no such component): its value, for plugins
+/// (`carry_mods`). One no package shapes, or dumped as "unknown", is
+/// `Unknown`, for the caller to guess.
+fn mod_component(ids: &Ids, name: &str, r: &mut Reader) -> Result<Value, Unreadable> {
+    let shapes = crate::resourcepacks::mods::component_shapes();
+    let shape = shapes.get(name).ok_or(Unreadable::Unknown)?;
+    // Nesting is bounded in `stack` and by the shape's own depth.
+    wire(ids, shape, r)
+}
+
+/// A registry entry's name by the server's id, else the id.
+fn named(registry: RegistryId, id: i32) -> Value {
+    u32::try_from(id)
+        .ok()
+        .and_then(|id| crate::protocol::wire_registry_name(registry, id).flatten())
+        .map_or_else(|| Value::from(id), Value::from)
+}
+
+fn hex(bytes: &[u8]) -> Value {
+    Value::from(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Reads one value of a dumped `shape`, as JSON.
+fn wire(ids: &Ids, shape: &Value, r: &mut Reader) -> Result<Value, Unreadable> {
     let sink = &mut Vec::new();
-    let (ns, path) = name.split_once(':').unwrap_or(("", name));
-    match (ns, path) {
-        // `ByteBufCodecs.INT` and `FLOAT`.
-        (
-            "sophisticatedcore",
-            "number_of_inventory_slots"
-            | "number_of_upgrade_slots"
-            | "main_color"
-            | "accent_color"
-            | "open_tab_id"
-            | "energy_stored"
-            | "burn_time_total"
-            | "cook_time_total"
-            | "level"
-            | "levels_to_store"
-            | "levels_to_take"
-            | "disc_slot_active"
-            | "stored_xp",
-        )
-        | ("sophisticatedbackpacks", "columns_taken" | "loot_factor") => copy(r, sink, 4),
-        // `ByteBufCodecs.BOOL`.
-        (
-            "sophisticatedcore",
-            "linked_storage_primary_endpoint"
-            | "shift_click_into_storage"
-            | "refill_crafting_grid"
-            | "refill_input"
-            | "compact_non_uncraftable"
-            | "should_work_in_gui"
-            | "is_cooking"
-            | "feed_immediately_when_hurt"
-            | "is_playing"
-            | "pickup_items"
-            | "pickup_xp"
-            | "is_input"
-            | "interact_with_hand"
-            | "interact_with_world"
-            | "interact_with_fluid_handler"
-            | "should_void_overflow"
-            | "mend_items"
-            | "enabled"
-            | "shuffle"
-            | "match_all_effects"
-            | "match_effect_duration"
-            | "match_effect_amplifier",
-        )
-        | (
-            "sophisticatedbackpacks",
-            "linked_mob_catcher" | "filter_by_inventory" | "should_swap_weapon",
-        ) => copy(r, sink, 1),
-        // `ByteBufCodecs.VAR_LONG`.
-        (
-            "sophisticatedcore",
-            "linked_storage_render_revision"
-            | "burn_time_finish"
-            | "cook_time_finish"
-            | "disc_finish_time",
-        ) => r.varlong().map(drop).need(),
-        // Enums (`NeoForgeStreamCodecs.enumCodec`, `Direction`) and `VAR_INT`.
-        (
-            "sophisticatedcore",
-            "sort_by"
-            | "void_type"
-            | "automation_direction"
-            | "repeat_mode"
-            | "feed_at_hunger_level"
-            | "direction",
-        )
-        | ("sophisticatedbackpacks", "inventory_order" | "tool_swap_mode")
-        | ("createdieselgenerators", "oil_scanner_progress" | "oil_scanner_state") => {
-            varint(r, sink)
+    let obj = match shape {
+        Value::String(leaf) => {
+            let start = r.pos();
+            // Skipped here, then the bytes read as a value.
+            let value =
+                |r: &mut Reader, read: fn(&mut torch_mod_api::buf::Reader) -> Option<Value>| {
+                    read(&mut torch_mod_api::buf::Reader::new(r.slice_from(start))).need()
+                };
+            return match leaf.as_str() {
+                "unit" => Ok(Value::Null),
+                "bool" => Ok(Value::from(r.u8().need()? != 0)),
+                "byte" => Ok(Value::from(r.u8().need()? as i8)),
+                "short" => {
+                    copy(r, sink, 2).map(|()| Value::from(i16::from_be_bytes([sink[0], sink[1]])))
+                }
+                "int" => Ok(Value::from(r.i32().need()?)),
+                "float" => copy(r, sink, 4).and_then(|()| value(r, |b| b.f32().map(Value::from))),
+                "long" => copy(r, sink, 8).and_then(|()| value(r, |b| b.i64().map(Value::from))),
+                "double" => copy(r, sink, 8).and_then(|()| value(r, |b| b.f64().map(Value::from))),
+                "varint" => Ok(Value::from(r.varint().need()?)),
+                "varlong" => Ok(Value::from(r.varlong().need()?)),
+                "string" => {
+                    string(r, sink)?;
+                    value(r, |b| b.string().map(Value::from))
+                }
+                "bytes" => {
+                    let len = r.count().need()?;
+                    Ok(hex(r.take(len).need()?))
+                }
+                "nbt" => {
+                    nbt(r, sink)?;
+                    Ok(value(r, |b| b.nbt()).unwrap_or(Value::Null))
+                }
+                "stack" => {
+                    let mut peek = Reader::new(r.rest());
+                    let count = peek.varint().need()?;
+                    let item = if count > 0 { peek.varint() } else { None };
+                    stack(ids, r, sink)?;
+                    Ok(match item {
+                        Some(item) => {
+                            serde_json::json!({"item": named(RegistryId::Item, item), "count": count})
+                        }
+                        None => Value::Null,
+                    })
+                }
+                "fluid" => {
+                    let mut peek = Reader::new(r.rest());
+                    let amount = peek.varint().need()?;
+                    let fluid = if amount > 0 { peek.varint() } else { None };
+                    fluid_stack(ids, r)?;
+                    Ok(match fluid {
+                        Some(fluid) => {
+                            serde_json::json!({"fluid": named(RegistryId::Fluid, fluid), "amount": amount})
+                        }
+                        None => Value::Null,
+                    })
+                }
+                "patch" => patch(ids, r, sink).map(|()| Value::Null),
+                // 0 and a tag, the count + 1 and the ids, or (below 0) a
+                // NeoForge set type this client can't read.
+                "holder_set" => match r.varint().need()? {
+                    0 => string(r, sink).map(|()| Value::Null),
+                    n if n > 0 => (1..n)
+                        .try_for_each(|_| varint(r, sink))
+                        .map(|()| Value::Null),
+                    _ => Err(Unreadable::Malformed),
+                },
+                _ => Err(Unreadable::Unknown),
+            };
         }
-        ("sophisticatedcore", "storage_uuid") => copy(r, sink, 16),
-        // `CustomData`: a tag.
-        ("sophisticatedcore", "render_info_tag") => nbt(r, sink),
-        // Identifiers and strings.
-        ("sophisticatedcore", "recipe_id")
-        | ("sophisticatedbackpacks", "loot_table" | "template_location" | "item_name")
-        | ("createdieselgenerators", "mold_type") => string(r, sink),
-        // `ItemContainerContents`: a list of stacks.
-        ("sophisticatedcore", "cooking_inventory" | "lenient_container") => {
-            list(r, sink, |r, out| stack(ids, r, out))
+        Value::Object(obj) => obj,
+        _ => return Err(Unreadable::Unknown),
+    };
+    let count = |r: &mut Reader| -> Result<usize, Unreadable> {
+        if obj.get("count").and_then(Value::as_str) == Some("int") {
+            usize::try_from(r.i32().need()?).ok().need()
+        } else {
+            r.count().need()
         }
-        // `SimpleItemContent`: an optional stack.
-        ("sophisticatedcore", "input_item" | "result_item") => stack(ids, r, sink),
-        // `SimpleFluidContent`: an optional fluid stack.
-        ("sophisticatedcore" | "createdieselgenerators", "fluid_contents") => fluid_stack(ids, r),
-        ("sophisticatedcore", "fluid_filters") => list(r, sink, |r, _| fluid_stack(ids, r)),
-        _ => Err(Unreadable::Unknown),
+    };
+    // Room for `n` items of `parts` (all-unit items take no bytes and no loop).
+    let fits = |r: &Reader, n: usize, parts: &[&Value]| -> Result<bool, Unreadable> {
+        let least: usize = parts.iter().map(|p| least_len(p)).sum();
+        if least > 0 && n > r.remaining() / least {
+            return Err(Unreadable::Malformed);
+        }
+        Ok(least > 0)
+    };
+    if let Some(n) = obj.get("fixed") {
+        let n = n.as_u64().and_then(|n| usize::try_from(n).ok()).need()?;
+        Ok(hex(r.take(n).need()?))
+    } else if let Some(inner) = obj.get("optional") {
+        if flag(r, sink)? {
+            wire(ids, inner, r)
+        } else {
+            Ok(Value::Null)
+        }
+    } else if let Some(inner) = obj.get("holder") {
+        // A registry id + 1, or 0 and the value inline.
+        match r.varint().need()? {
+            0 => wire(ids, inner, r),
+            id => Ok(Value::from(id - 1)),
+        }
+    } else if let Some(inner) = obj.get("list") {
+        let n = count(r)?;
+        let mut out = Vec::new();
+        if fits(r, n, &[inner])? {
+            for _ in 0..n {
+                out.push(wire(ids, inner, r)?);
+            }
+        }
+        Ok(Value::Array(out))
+    } else if let Some(Value::Array(parts)) = obj.get("record") {
+        parts
+            .iter()
+            .map(|p| wire(ids, p, r))
+            .collect::<Result<_, _>>()
+            .map(Value::Array)
+    } else if let Some(Value::Array(kv)) = obj.get("map")
+        && let [k, v] = kv.as_slice()
+    {
+        // Pairs: a map's keys needn't be strings.
+        let n = count(r)?;
+        let mut out = Vec::new();
+        if fits(r, n, &[k, v])? {
+            for _ in 0..n {
+                out.push(Value::Array(vec![wire(ids, k, r)?, wire(ids, v, r)?]));
+            }
+        }
+        Ok(Value::Array(out))
+    } else if let Some(Value::Array(lr)) = obj.get("either")
+        && let [left, right] = lr.as_slice()
+    {
+        wire(ids, if flag(r, sink)? { left } else { right }, r)
+    } else {
+        Err(Unreadable::Unknown)
+    }
+}
+
+/// The fewest bytes a value of `shape` takes: 0 only for units.
+fn least_len(shape: &serde_json::Value) -> usize {
+    match shape {
+        serde_json::Value::String(leaf) if leaf == "unit" => 0,
+        serde_json::Value::Object(obj) => {
+            if let Some(n) = obj.get("fixed") {
+                n.as_u64().map_or(1, |n| n.min(1 << 20) as usize)
+            } else if let Some(serde_json::Value::Array(parts)) = obj.get("record") {
+                parts.iter().map(least_len).fold(0, usize::saturating_add)
+            } else {
+                1
+            }
+        }
+        _ => 1,
     }
 }
 
@@ -1202,4 +1430,166 @@ fn firework_explosion(r: &mut Reader, out: &mut Vec<u8>) -> Walk {
     list(r, out, |r, out| copy(r, out, 4))?;
     list(r, out, |r, out| copy(r, out, 4))?;
     copy(r, out, 2)
+}
+
+/// The dumped shapes of Sophisticated Core and Backpacks and Create Diesel
+/// Generators (`components.json`), as a test's mounted packages.
+#[cfg(test)]
+pub(super) fn use_test_shapes() {
+    crate::resourcepacks::mods::set_component_shapes(&[(
+        "test".into(),
+        include_str!("data/test-mod-components.json").into(),
+    )]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read(shape: serde_json::Value, bytes: &[u8]) -> (Walk, usize) {
+        let mut r = Reader::new(bytes);
+        let walked = wire(super::super::hop::Hop::v767().ids(), &shape, &mut r);
+        (walked.map(drop), r.pos())
+    }
+
+    #[test]
+    fn nested_shapes_read_to_their_end() {
+        let shape = json!({"record": [
+            "int",
+            {"optional": {"list": {"record": ["string", "stack"]}}},
+            {"map": ["varint", "varlong"], "count": "int"},
+            {"either": ["bool", {"fixed": 3}]},
+            {"holder": "string"},
+            "holder_set",
+            {"list": "unit"},
+        ]});
+        let mut b = vec![0, 0, 0, 7];
+        // Some list of two: ("a", stone x1), ("", empty).
+        b.extend([1, 2, 1, b'a', 1, 1, 0, 0, 0, 0]);
+        b.extend([0, 0, 0, 1, 0x81, 0x01, 0xFF, 0xFF, 0x01]);
+        b.extend([0, 9, 9, 9]);
+        b.extend([0, 1, b'x']);
+        b.extend([3, 4, 5]);
+        // A billion units: no bytes, no loop.
+        b.extend([0x80, 0x94, 0xEB, 0xDC, 0x03]);
+        assert_eq!(read(shape, &b), (Ok(()), b.len()));
+    }
+
+    #[test]
+    fn hostile_bytes_are_refused_without_panic() {
+        let shape = json!({"list": {"record": ["long", {"list": "stack", "count": "int"}]}});
+        // A count far past the bytes left.
+        assert_eq!(
+            read(shape.clone(), &[0xFF, 0xFF, 0xFF, 0xFF, 0x07]).0,
+            Err(Unreadable::Malformed)
+        );
+        assert!(
+            read(json!({"list": "int", "count": "int"}), &[0x80, 0, 0, 0])
+                .0
+                .is_err()
+        );
+        assert!(read(json!("holder_set"), &[0x7F]).0.is_err());
+        for len in 0..64 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            for s in [
+                &shape,
+                &json!("nbt"),
+                &json!({"either": ["string", "fluid"]}),
+            ] {
+                let _ = read(s.clone(), &bytes);
+            }
+        }
+        // A shape this client doesn't know leaves the bytes to the guess.
+        assert_eq!(
+            read(json!("unknown"), &[1, 2]),
+            (Err(Unreadable::Unknown), 0)
+        );
+        assert_eq!(
+            read(json!({"tuple": []}), &[1]),
+            (Err(Unreadable::Unknown), 0)
+        );
+    }
+
+    #[test]
+    fn deeply_nested_containers_are_refused_not_overflowed() {
+        let container = names()
+            .old
+            .iter()
+            .position(|n| n == "minecraft:container")
+            .unwrap() as u8;
+        // A stone holding a stone holding... 100k deep: six bytes a level.
+        let level = [1, 1, 1, 0, container, 1];
+        let deep: Vec<u8> = level.repeat(100_000);
+        let mut r = Reader::new(&deep);
+        let mut out = Vec::new();
+        let ids = super::super::hop::Hop::v767().ids();
+        assert_eq!(stack(ids, &mut r, &mut out), Err(Unreadable::Malformed));
+        // A few levels still read.
+        let mut shallow = level.repeat(3);
+        shallow.push(0);
+        let mut r = Reader::new(&shallow);
+        assert_eq!(stack(ids, &mut r, &mut Vec::new()), Ok(()));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn values_read_as_json() {
+        let shape = json!({"record": ["int", "string", {"optional": "bool"},
+            {"map": ["string", "varint"]}, {"fixed": 2}, "unit"]});
+        let b = [0, 0, 1, 0, 2, b'h', b'i', 1, 1, 1, 1, b'k', 5, 0xAB, 0xCD];
+        let mut r = Reader::new(&b);
+        let value = wire(super::super::hop::Hop::v767().ids(), &shape, &mut r).unwrap();
+        assert_eq!(value, json!([256, "hi", true, [["k", 5]], "abcd", null]));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn mod_values_ride_in_custom_data_and_come_off_again() {
+        let id = native("minecraft:custom_data").unwrap();
+        let mods = [("m:colour".to_owned(), json!("caf\u{e9}"))];
+        // No custom data: one is made, and taken off whole.
+        let mut entries = Vec::new();
+        carry_mods(&mut entries, &mods);
+        assert_eq!(entries[0].0, id);
+        assert!(String::from_utf8_lossy(&entries[0].1).contains(r#"caf\u00e9"#));
+        assert_eq!(strip_mods(&entries[0].1), None);
+        // The server's own: kept as it was.
+        let own = vec![10, 8, 0, 1, b'a', 0, 1, b'b', 0];
+        let mut entries = vec![(id, own.clone())];
+        carry_mods(&mut entries, &mods);
+        assert_ne!(entries[0].1, own);
+        assert_eq!(strip_mods(&entries[0].1), Some(own));
+        // Unreadable bytes go back untouched.
+        assert_eq!(strip_mods(&[10, 8, 0]), Some(vec![10, 8, 0]));
+    }
+
+    #[test]
+    fn a_package_s_shapes_name_its_components() {
+        use_test_shapes();
+        let ids = super::super::hop::Hop::v767().ids();
+        let uuid = [7; 16];
+        let mut r = Reader::new(&uuid);
+        assert_eq!(
+            mod_component(ids, "sophisticatedcore:storage_uuid", &mut r),
+            Ok(json!([
+                0x0707_0707_0707_0707_i64,
+                0x0707_0707_0707_0707_i64
+            ]))
+        );
+        assert_eq!(r.remaining(), 0);
+        let mut r = Reader::new(&[1]);
+        assert_eq!(
+            mod_component(ids, "nomod:thing", &mut r),
+            Err(Unreadable::Unknown)
+        );
+        assert_eq!(r.pos(), 0);
+        // `fluid_filters`: two empty fluid stacks.
+        let mut r = Reader::new(&[2, 0, 0]);
+        assert_eq!(
+            mod_component(ids, "sophisticatedcore:fluid_filters", &mut r),
+            Ok(json!([null, null]))
+        );
+        assert_eq!(r.remaining(), 0);
+    }
 }
