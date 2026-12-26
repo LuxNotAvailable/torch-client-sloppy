@@ -242,7 +242,7 @@ fn update_fluid_height_and_do_fluid_pushing(
                 if fluid_at_cur_pos.kind != checking_fluid {
                     continue;
                 }
-                let fluid_max_y = (cur_y as f32 + fluid_at_cur_pos.height()) as f64;
+                let fluid_max_y = (cur_y as f32 + height_in(&fluid_at_cur_pos, world, cur_pos)) as f64;
                 if fluid_max_y < checking_liquids_aabb.min.y {
                     continue;
                 }
@@ -306,7 +306,7 @@ pub fn is_eye_in_fluid(kind: FluidKind, eye_y: f64, position: Position, world: &
         return false;
     }
     let fluid_bottom = pos.y as f64;
-    let fluid_top = fluid_bottom + fluid.height() as f64;
+    let fluid_top = fluid_bottom + height_in(&fluid, world, pos) as f64;
     eye_y >= fluid_bottom && eye_y <= fluid_top
 }
 

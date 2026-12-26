@@ -71,6 +71,13 @@ Treat as our code. History: `git log -- vendor/azalea`. Main areas:
   swimming, `travel_in_fluid`'s water branch (`travel.rs`), jump and sink
   (`lib.rs`); a bucket's ray stops at its sources, not falling ones
   (`clip.rs`). Sprint rules: `azalea-client/src/plugins/movement.rs`.
+- Vanilla water and lava (`azalea-block/src/fluid_state.rs`): levels 8 to
+  15 are a full falling fluid, as `LiquidBlock.stateCache`, and a broken
+  waterlogged block leaves a source, not falling water. A fluid under more
+  of itself is a full block high (`FluidState.getHeight`):
+  `azalea-physics/src/fluids.rs`, `azalea-entity/src/plugin/mod.rs`. Tests:
+  `azalea-physics/tests/fluids.rs`, run in `vendor/azalea` with the root's
+  toolchain (`cargo +nightly-2026-04-11 test -p azalea-physics`).
 - Modded items go out under their raw id (`modded_kind`): creative slots
   (`UntrustedItemStack`, `slot.rs`) and click hashes (`HashedActualItem`,
   `s_container_click.rs`).

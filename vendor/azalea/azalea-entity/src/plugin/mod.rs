@@ -100,11 +100,14 @@ pub fn update_fluid_on_eyes(
 
             let adjusted_eye_y = position.y + (dimensions.eye_height as f64) - 0.1111111119389534;
             let eye_block_pos = BlockPos::from(position.with_y(adjusted_eye_y));
-            let fluid_at_eye = world
-                .read()
-                .get_fluid_state(eye_block_pos)
-                .unwrap_or_default();
-            let fluid_cutoff_y = (eye_block_pos.y as f32 + fluid_at_eye.height()) as f64;
+            let world = world.read();
+            let fluid_at_eye = world.get_fluid_state(eye_block_pos).unwrap_or_default();
+            // `FluidState.getHeight`: full under more of the same fluid.
+            let same_above = world
+                .get_fluid_state(eye_block_pos.up(1))
+                .is_some_and(|above| above.kind == fluid_at_eye.kind);
+            let height = if same_above { 1. } else { fluid_at_eye.height() };
+            let fluid_cutoff_y = (eye_block_pos.y as f32 + height) as f64;
             if fluid_cutoff_y > adjusted_eye_y {
                 **fluid_on_eyes = fluid_at_eye.kind;
             } else {

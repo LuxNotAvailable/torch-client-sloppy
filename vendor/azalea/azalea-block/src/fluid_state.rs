@@ -60,6 +60,22 @@ impl FluidState {
         }
     }
 
+    /// `LiquidBlock.stateCache`: 0 is the source, 1 to 7 flow, 8 and up fall.
+    fn from_block_level(kind: FluidKind, level: u8) -> Self {
+        let falling = level >= 8;
+        Self {
+            kind,
+            amount: if falling { 8 } else { 8 - level },
+            falling,
+        }
+    }
+
+    /// `FlowingFluid.getLegacyLevel`: the fluid block's `level`.
+    fn block_level(&self) -> BlockStateIntegerRepr {
+        let level = to_or_from_legacy_fluid_level(self.amount) + if self.falling { 8 } else { 0 };
+        level as BlockStateIntegerRepr
+    }
+
     pub fn height(&self) -> f32 {
         self.amount as f32 / 9.
     }
@@ -112,21 +128,13 @@ impl From<BlockState> for FluidState {
                 let level = state
                     .property::<crate::properties::WaterLevel>()
                     .expect("water block should always have WaterLevel");
-                return Self {
-                    kind: FluidKind::Water,
-                    amount: to_or_from_legacy_fluid_level(level as u8),
-                    falling: false,
-                };
+                return Self::from_block_level(FluidKind::Water, level as u8);
             }
             BlockKind::Lava => {
                 let level = state
                     .property::<crate::properties::LavaLevel>()
                     .expect("lava block should always have LavaLevel");
-                return Self {
-                    kind: FluidKind::Lava,
-                    amount: to_or_from_legacy_fluid_level(level as u8),
-                    falling: false,
-                };
+                return Self::from_block_level(FluidKind::Lava, level as u8);
             }
             BlockKind::BubbleColumn
             | BlockKind::Seagrass
@@ -152,10 +160,10 @@ impl From<FluidState> for BlockState {
             // A mod's fluid block isn't known here; the server sends it.
             FluidKind::Empty | FluidKind::Modded(_) => BlockState::AIR,
             FluidKind::Water => BlockState::from(crate::blocks::Water {
-                level: crate::properties::WaterLevel::from(state.amount as BlockStateIntegerRepr),
+                level: crate::properties::WaterLevel::from(state.block_level()),
             }),
             FluidKind::Lava => BlockState::from(crate::blocks::Lava {
-                level: crate::properties::LavaLevel::from(state.amount as BlockStateIntegerRepr),
+                level: crate::properties::LavaLevel::from(state.block_level()),
             }),
         }
     }
