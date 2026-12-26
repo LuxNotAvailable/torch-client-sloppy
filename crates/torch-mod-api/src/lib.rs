@@ -1,4 +1,4 @@
-//! The Torch mod API, version 2 (`docs/MOD_API.md`): what a ported mod's
+//! The Torch mod API, version 3 (`docs/MOD_API.md`): what a ported mod's
 //! client code is written against. A port implements [`Plugin`] and calls
 //! [`export_plugin!`]; built for `wasm32-unknown-unknown`, it becomes the
 //! `plugin.wasm` in its mod's `.torchmod` package.
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub use serde_json::Value;
 
 /// The API version this SDK builds plugins for.
-pub const API_VERSION: i32 = 2;
+pub const API_VERSION: i32 = 3;
 
 /// What a plugin handles, returned once from `init`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +41,10 @@ pub struct Registration {
     /// ([`Plugin::entity`]).
     #[serde(default)]
     pub entities: Vec<String>,
+    /// Of those, the types posed every client tick
+    /// ([`Plugin::animate_entity`]): Java's `EntityModel.setupAnim`.
+    #[serde(default)]
+    pub animated_entities: Vec<String>,
     /// Packet channels this plugin reads ([`Plugin::payload`]) or sends on
     /// outside its own namespace (a library mod's,
     /// `sophisticatedcore:transfer_items`).
@@ -100,6 +104,14 @@ pub struct KeyView {
     /// In a menu, the slot under the mouse (Java's `getSlotUnderMouse`).
     #[serde(default)]
     pub slot: Option<SlotView>,
+    /// Modifier keys held (`Screen.hasShiftDown`, `hasControlDown`,
+    /// `hasAltDown`).
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
 }
 
 /// A menu slot.
@@ -167,7 +179,9 @@ pub struct Redraw {
     pub screen: bool,
 }
 
-/// An entity as the plugin sees it, when it appears.
+/// An entity as the plugin sees it: when it appears ([`Plugin::entity`])
+/// and, for `animated_entities`, every client tick
+/// ([`Plugin::animate_entity`]). Angles are degrees, Java's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntityView {
     /// Its type id (`mymod:biplane`).
@@ -190,6 +204,60 @@ pub struct EntityView {
     /// ids for the indices.
     #[serde(default)]
     pub data: Value,
+    /// `WalkAnimationState.position` and `speed` (`setupAnim`'s `limbSwing`
+    /// and `limbSwingAmount`).
+    #[serde(default)]
+    pub limb_swing: f32,
+    #[serde(default)]
+    pub limb_swing_amount: f32,
+    /// The head's yaw relative to the body (`netHeadYaw`) and its pitch
+    /// (`headPitch`).
+    #[serde(default)]
+    pub head_yaw: f32,
+    #[serde(default)]
+    pub head_pitch: f32,
+    /// `yBodyRot` (a non-living entity's `getYRot`): the rig is turned by it.
+    #[serde(default)]
+    pub body_yaw: f32,
+    /// `ageInTicks`: ticks since the client started tracking it, plus
+    /// `partial_tick`.
+    #[serde(default)]
+    pub age: f32,
+    /// The share of the tick the view is at (Java's `partialTick`).
+    #[serde(default)]
+    pub partial_tick: f32,
+    /// `hurtTime`: ticks left of the hurt flash, 0 when not hurt.
+    #[serde(default)]
+    pub hurt_time: u32,
+    /// `deathTime` plus `partial_tick` while dying, else 0.
+    #[serde(default)]
+    pub death_time: f32,
+    /// How far it moved this tick, blocks (`getDeltaMovement` as the client
+    /// saw it).
+    #[serde(default)]
+    pub velocity: [f64; 3],
+    #[serde(default)]
+    pub on_ground: bool,
+    /// `isBaby`, when the client knows (vanilla's ageable data).
+    #[serde(default)]
+    pub baby: bool,
+}
+
+/// An entity's parts posed for one tick ([`Plugin::animate_entity`]): the
+/// transform of each named part ([`Part::name`]), replacing the rig's.
+/// Parts left out keep theirs. The client blends between ticks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntityPose {
+    #[serde(default)]
+    pub parts: BTreeMap<String, Transform>,
+}
+
+impl EntityPose {
+    /// Poses part `name` (Java's `ModelPart` field) at `transform`.
+    pub fn set(&mut self, name: impl Into<String>, transform: Transform) -> &mut EntityPose {
+        self.parts.insert(name.into(), transform);
+        self
+    }
 }
 
 /// A block state, for hooks that depend on the state alone.
@@ -301,6 +369,9 @@ pub struct Part {
     /// follows the parent's motion with its own on top (a jointed arm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<usize>,
+    /// A name for [`EntityPose`] to pose it by (`head`, `left_leg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Java's `SpriteShiftEntry` with `shiftUVScrolling`: the part's quads drawn
@@ -338,6 +409,7 @@ impl Part {
             scroll: None,
             retexture: BTreeMap::new(),
             parent: None,
+            name: None,
         }
     }
 
@@ -364,6 +436,7 @@ impl Part {
             scroll: None,
             retexture: BTreeMap::new(),
             parent: None,
+            name: None,
         }
     }
 
@@ -394,6 +467,12 @@ impl Part {
 
     pub fn with_scroll(mut self, scroll: Scroll) -> Part {
         self.scroll = Some(scroll);
+        self
+    }
+
+    /// Names this part for [`EntityPose`].
+    pub fn with_name(mut self, name: impl Into<String>) -> Part {
+        self.name = Some(name.into());
         self
     }
 }
@@ -557,8 +636,8 @@ pub enum Animation {
     /// Moves in straight legs: `points` are `[tick, x, y, z]` (game ticks,
     /// an offset in sixteenths) in time order. Before the first it sits at
     /// the first, after the last at the last (an item stopping at a
-    /// belt's end).
-    Path { points: Vec<[f32; 4]> },
+    /// belt's end). `f64`: game time outgrows `f32`'s ticks in days.
+    Path { points: Vec<[f64; 4]> },
     /// Turns about `axis` through `pivot` by an angle keyed in time: `keys`
     /// are `[tick, degrees]` (game ticks) in time order, straight between
     /// them, held before the first and after the last. A one-off turn (a
@@ -568,7 +647,7 @@ pub enum Animation {
         axis: [f32; 3],
         #[serde(default = "centre")]
         pivot: [f32; 3],
-        keys: Vec<[f32; 2]>,
+        keys: Vec<[f64; 2]>,
     },
 }
 
@@ -580,6 +659,13 @@ pub struct ItemView {
     /// Its size (1 where a hook depends on the item's type alone).
     #[serde(default)]
     pub count: u32,
+    /// Its data components by id (`{"minecraft:dyed_color": ...}`) as the
+    /// client decoded them; `null` where it has none or the hook depends on
+    /// the type alone. A mod's own components come as JSON by the shapes
+    /// its package dumped (records and pairs as arrays, stacks as
+    /// `{"item", "count"}`); one without a known shape is left out.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub components: Value,
 }
 
 /// The local player, as a block entity that moves entities sees it.
@@ -664,7 +750,7 @@ fn white_rgb() -> u32 {
 }
 
 /// A mod's menu screen as the plugin sees it: when it opens, and again
-/// whenever its container data or slot count changes.
+/// whenever its container data, slot count or items change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScreenView {
     /// The menu type id (`mymod:press`).
@@ -695,6 +781,10 @@ pub struct ScreenView {
     /// not from `slots - 36`.
     #[serde(default)]
     pub player_start: Option<usize>,
+    /// What each slot holds, by slot index (`None` when empty): Java's
+    /// `menu.getSlot(i).getItem()`. A change asks for the screen again.
+    #[serde(default)]
+    pub items: Vec<Option<ItemView>>,
 }
 
 /// A menu screen: Java's `AbstractContainerScreen`. Coordinates are GUI
@@ -1036,6 +1126,16 @@ pub trait Plugin {
         Rig::default()
     }
 
+    /// An entity of a type in `animated_entities`, as it stands at the end
+    /// of this client tick (`partial_tick` 1): pose its named parts, as
+    /// Java's `setupAnim` sets `ModelPart` rotations. Called every tick
+    /// while it's drawn; the client blends between the last two answers
+    /// each frame, so the rig itself is asked for only when it changes.
+    fn animate_entity(&mut self, view: &EntityView) -> EntityPose {
+        let _ = view;
+        EntityPose::default()
+    }
+
     /// A packet on one of its `channels`, as the mod's server side wrote it
     /// (read it with [`buf::Reader`]). Keep what it says; the client asks
     /// again for the rigs it names.
@@ -1370,6 +1470,20 @@ macro_rules! export_plugin {
         }
 
         #[unsafe(no_mangle)]
+        pub extern "C" fn torch_animate_entity(ptr: i32, len: i32) -> i64 {
+            // SAFETY: the host wrote the view into a buffer from torch_alloc.
+            let input = unsafe { $crate::abi::input(ptr, len) };
+            let pose = match ::serde_json::from_slice::<$crate::EntityView>(input) {
+                Ok(view) => PLUGIN.with(|p| p.borrow_mut().animate_entity(&view)),
+                Err(e) => {
+                    $crate::host::log_line(&format!("unreadable entity view: {e}"));
+                    $crate::EntityPose::default()
+                }
+            };
+            $crate::abi::pack(::serde_json::to_vec(&pose).unwrap_or_default())
+        }
+
+        #[unsafe(no_mangle)]
         pub extern "C" fn torch_payload(ptr: i32, len: i32) -> i64 {
             // SAFETY: the host wrote the payload into a buffer from torch_alloc.
             let input = unsafe { $crate::abi::input(ptr, len) };
@@ -1536,6 +1650,52 @@ mod tests {
             serde_json::from_str(r#"{"geometry": {"block": {"block": "minecraft:stone"}}}"#)
                 .unwrap();
         assert_eq!(none.animation, Animation::None);
+    }
+
+    #[test]
+    fn version_3_views_read_with_their_defaults() {
+        let entity: EntityView = serde_json::from_str(
+            r#"{"type": "m:drone", "id": 7, "limb_swing": 1.5, "head_yaw": -20.0,
+                "age": 40.5, "velocity": [0.1, 0.0, 0.0], "on_ground": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (entity.limb_swing, entity.head_yaw, entity.age),
+            (1.5, -20.0, 40.5)
+        );
+        assert_eq!(
+            (entity.velocity[0], entity.on_ground, entity.baby),
+            (0.1, true, false)
+        );
+        let item: ItemView = serde_json::from_str(
+            r#"{"item": "m:pack", "count": 1, "components": {"minecraft:dyed_color": 255}}"#,
+        )
+        .unwrap();
+        assert_eq!(item.components["minecraft:dyed_color"], 255);
+        // No components: none written.
+        let plain = ItemView {
+            item: "m:pack".into(),
+            count: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"item":"m:pack","count":1}"#
+        );
+        let key: KeyView = serde_json::from_str(r#"{"name": "k", "shift": true}"#).unwrap();
+        assert!(key.shift && !key.ctrl && !key.alt);
+        let mut pose = EntityPose::default();
+        pose.set("head", Transform::default());
+        let back: EntityPose =
+            serde_json::from_value(serde_json::to_value(&pose).unwrap()).unwrap();
+        assert_eq!(back, pose);
+        // Ticks past f32's 2^24 keep their place.
+        let late = 20_000_001.0;
+        let turn: Animation = serde_json::from_str(&format!(
+            r#"{{"turn": {{"axis": [0, 1, 0], "keys": [[{late}, 90]]}}}}"#
+        ))
+        .unwrap();
+        assert!(matches!(turn, Animation::Turn { keys, .. } if keys[0][0] == late));
     }
 
     #[test]

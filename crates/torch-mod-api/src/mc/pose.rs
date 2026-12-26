@@ -698,6 +698,7 @@ impl SuperByteBuffer {
             scroll: self.scroll.clone(),
             retexture: Default::default(),
             parent: None,
+            name: None,
         }
     }
 }

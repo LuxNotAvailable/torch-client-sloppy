@@ -1181,7 +1181,12 @@ fn mod_keys(
     }
     // In the world, or a menu screen (Java's `AbstractContainerScreen`):
     // with the slot under the mouse.
-    let mut view = torch_mod_api::KeyView::default();
+    let mut view = torch_mod_api::KeyView {
+        shift: keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+        ctrl: keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
+        alt: keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]),
+        ..Default::default()
+    };
     if state.screen != Screen::None {
         let s = shared.0.lock().unwrap();
         let kind = s.session.container.container_kind;
@@ -1197,13 +1202,18 @@ fn mod_keys(
                 (state.screen != Screen::Inventory).then(|| s.session.container.player_start);
             view.slot = Some(torch_mod_api::SlotView {
                 index: i as u32,
-                item: (stack.count > 0).then(|| torch_mod_api::ItemView {
-                    item: if stack.item.contains(':') {
-                        stack.item.to_owned()
-                    } else {
-                        format!("minecraft:{}", stack.item)
-                    },
-                    count: u32::from(stack.count),
+                item: (stack.count > 0).then(|| {
+                    crate::modapi::screens::menu_item(i).unwrap_or_else(|| {
+                        torch_mod_api::ItemView {
+                            item: if stack.item.contains(':') {
+                                stack.item.to_owned()
+                            } else {
+                                format!("minecraft:{}", stack.item)
+                            },
+                            count: u32::from(stack.count),
+                            ..Default::default()
+                        }
+                    })
                 }),
                 inventory_slot: inventory_slot(slots.len(), player, i),
             });

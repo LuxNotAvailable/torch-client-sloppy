@@ -31,12 +31,22 @@ spinning shaft costs one call when its speed changes, not one per frame.
 This keeps the interpreter off the hot path and makes the API declarative,
 which is also easier to port to and to check.
 
-## Version 2
+## Version 3
 
-`api: 2` in a package manifest. The host loads only plugins whose
+`api: 3` in a package manifest. The host loads only plugins whose
 `torch_api()` is its own version: each version may reshape the views, so a
-mod is re-converted for a new client. 2 adds `host::player` and the slot
-under the mouse in `KeyView`.
+mod is re-converted for a new client. 2 added `host::player` and the slot
+under the mouse in `KeyView`. 3 adds what Java's entity models read
+(`EntityView`'s walk, head, age, hurt and death fields) and the
+`animate_entity` hook that poses named parts each tick; stacks'
+components (`ItemView::components`); a menu's items (`ScreenView::items`);
+modifier keys in `KeyView`; and `f64` times in `path` and `turn`.
+
+Plugins live for a connection: on a join or a server switch (a `login`
+packet, which a proxy's switch also sends; not a respawn) each one that
+was called is started afresh from its wasm, and the answers kept from the
+last server (block and item tints) are dropped. A plugin turned off for
+failing gets another chance there.
 
 ### Handlers
 
@@ -48,10 +58,11 @@ A plugin registers handlers in `init`:
 | `tick` | of those, the types in `ticking` | every client tick (20 a second) while the player is within 96 blocks | a `Rig`, after advancing the plugin's own state for that block entity |
 | `entity_motion` | block entity types in `moves_entities` (`mymod:belt`) | every tick the local player stands on or in one | a `Motion`: `move_by` (moved with collision), then `steps` in order (`move`, `offset` (`setPos` relative, no collision), `velocity`, `on_ground`, `reset_fall`), then `velocity` |
 | `entity` | entity type ids in `entities` (`mymod:biplane`) | when an entity of the type appears, and when its data or a `payload` changes it | a `Rig`, in the entity's own frame |
+| `animate_entity` | of those, the types in `animated_entities` | every client tick while one is drawn within 96 blocks, as the tick ends | an `EntityPose`: transforms by part name (`Part::name`), Java's `setupAnim` |
 | `payload` | the mod's packet channels in `channels` (`mymod:sync_state`) | each play-phase packet the server sends on one | a `Redraw`: entity ids and block entity positions whose rigs to ask for again |
 | `block_tint` | block ids in `tinted_blocks` (`mymod:maple_leaves`) | once per block state, then kept | a `Tint`: `none`, `grass`, `foliage`, `dry_foliage`, `water` (the biome's colour, blended by position) or `color` (`0xRRGGBB`) |
 | `fluid` | source fluid ids in `fluids` (`mymod:honey`; its flowing form asks as it) | once per fluid, then kept | a `FluidLook` (`still`, `flowing`: block atlas sprites; `tint`: `0xRRGGBB`), or `null` to leave it to the client |
-| `item_tints` | item ids in `tinted_items` (`mymod:custom_egg`) | once per item, then kept | the colours of its tint indices (`tintindex`), `0xRRGGBB` each |
+| `item_tints` | item ids in `tinted_items` (`mymod:custom_egg`) | once per item with no components (baked into its models), and once per distinct stack with components (kept, up to 512 stacks; cleared with the plugins) | the colours of its tint indices (`tintindex`), `0xRRGGBB` each |
 | `screen` | menu type ids in `screens` (`mymod:press`) | when the menu opens, and when its data slots or slot count change | a `Screen`, or `null` for the client's plain grid |
 | `screen_input` | its screens' input | a button pressed, a text field edited or submitted, a scroll bar moved, a key pressed | a `ScreenAnswer`: the `screen` from then on (or `null`), `consumed`, `close` |
 | `key` | key bindings in `keys` (Java's `KeyMapping`s) | each press, in the world or in a modded menu | nothing; it tells the server with `host::send_to_server` |
@@ -115,10 +126,25 @@ for the rigs the `Redraw` names. Payloads reach every plugin listing the
 channel, in load order, then arrival order, on the network thread.
 
 `entity` gets an `EntityView` (`{"type": ..., "id": ..., "width": ...,
-"height": ..., "time": ..., "data": {...}}`; the size is the type's own). Its parts are in
+"height": ..., "time": ..., "data": {...}, ...}`; the size is the type's
+own), with what Java's models read: `limb_swing` and `limb_swing_amount`
+(`WalkAnimationState`), `head_yaw` (relative to the body, `netHeadYaw`) and
+`head_pitch`, `body_yaw`, `age` (`ageInTicks`: ticks tracked plus
+`partial_tick`), `hurt_time`, `death_time`, `velocity` (blocks moved this
+tick), `on_ground` and `baby`; angles in degrees. Its parts are in
 the entity's frame: the origin at its feet, `+Z` the way it faces,
 sixteenths of a block. The client places the rig at the entity every frame
-and turns it by the entity's yaw; animations play as on block entities. An
+and turns it by `body_yaw` (a living entity's `yBodyRot`, else its yaw);
+animations play as on block entities.
+
+`animate_entity` is the cheap path for a model that moves with its
+entity: the rig is built once, and each tick the plugin answers only the
+named parts' transforms (each replaces that part's `transform`; parts it
+leaves out keep the rig's), from an `EntityView` as the tick ends
+(`partial_tick` 1). The client blends each part between the last two
+answers by the frame's partial tick, as Java lerps, so the pose stays in
+step with the entity's interpolated position. Children (`parent`) follow
+a posed part. An
 entity a plugin draws loses the placeholder box. `data` holds the synced
 entity data the client could read, by data index (numbers, booleans,
 strings, positions, vectors, UUIDs, poses, NBT; item stacks, text and
@@ -130,7 +156,8 @@ can't depend on position or time, since the answer is kept per state.
 
 `screen` is Java's `MenuScreens.register` plus the screen class. It gets a
 `ScreenView` (`{"menu": ..., "title": ..., "extra": [...], "data": [...],
-"slots": 38, "window": [427, 240], "player_start": 2}`): `extra` is the data NeoForge opened
+"slots": 38, "window": [427, 240], "player_start": 2, "items": [...]}`):
+`items` is what each slot holds (`ItemView`s, `null` empty), `extra` is the data NeoForge opened
 the menu with (the buffer the mod's `IContainerFactory` reads, often a
 block position; read it with `buf::Reader`), `data` the menu's
 `ContainerData` slots by index (32; unsent ones read 0), `slots` how many
@@ -139,7 +166,7 @@ slots the server sent, `window` the GUI's size in GUI pixels (Java's
 `player_start` where the client found the player's 36 slots by matching
 the inventory (`null` until it has; a menu may have slots after them, as
 Sophisticated's upgrades, so lay out from it, not `slots - 36`). It
-is asked again when any of those change, or when a payload's `Redraw`
+is asked again when any of those (items included) change, or when a payload's `Redraw`
 says `screen` (state the server sent). It answers a
 `Screen`, an `AbstractContainerScreen` in GUI pixels from its top left:
 
@@ -204,11 +231,23 @@ squeezed into a 256-pixel cell.
 language names it and the options save it), `default` (`key.keyboard.b`,
 `key.mouse.middle`, empty for none) and `category` (a translation key).
 They show in Controls after vanilla's, rebindable. `key` gets a `KeyView`:
-`name`; `screen`, the open menu's type id (`minecraft:inventory` for the
-player's own, `minecraft:generic_9x3`, a mod's) or `null` in the world;
-in a menu, `slot`, the slot under the mouse (`index`, its `item` as
-`{"item", "count"}`, and `inventory_slot`, Java's `Slot.getSlotIndex` when
-it's one of the player's). What the crosshair is on, and the held items,
+`name`; `shift`, `ctrl`, `alt` (held); `screen`, the open menu's type id
+(`minecraft:inventory` for the player's own, `minecraft:generic_9x3`, a
+mod's) or `null` in the world; in a menu, `slot`, the slot under the mouse
+(`index`, its `item` as an `ItemView`, and `inventory_slot`, Java's
+`Slot.getSlotIndex` when it's one of the player's).
+
+An `ItemView` is `{"item", "count", "components"}`: `components` the
+stack's data components by id as the client decoded them
+(`{"minecraft:dyed_color": 3949738, "minecraft:custom_name": ...}`, left
+out when none). A mod's own components are there too, read by
+the shapes its package dumped (`TORCHMOD_FORMAT.md`, `components.json`):
+records and pairs as arrays, stacks as `{"item", "count"}`, fixed bytes
+as hex. One without a known shape is left out. `item_tints` is asked with the item alone, no
+components, and that answer is baked into the item's models; a stack with
+components (a dyed backpack's `sophisticatedcore:main_color`) is asked again
+with them, and a different answer draws that stack (GUI, hands, dropped,
+frames) with its own colours. What the crosshair is on, and the held items,
 come from `host::player()`.
 Keys reach plugins in the world and on menu screens (Java's
 `AbstractContainerScreen`), not in other screens or while typing. A press
@@ -291,6 +330,10 @@ Animation, played after the transform:
 | `path` | `points` (`[tick, x, y, z]`, game ticks and an offset) | straight legs between the points; held at the first before it and at the last after (an item gliding to a belt's end) |
 | `turn` | `axis`, `pivot`, `keys` (`[tick, degrees]`) | an angle straight between keys, held past either end: a one-off turn (two keys), an eased one (a key a tick), a joint of an arm |
 
+`path` and `turn` times are `f64` game ticks: `f32` can't tell ticks
+apart past 2^24 (ten days of game time), so build them from
+`view.nbt_time as f64`.
+
 Parents (optional, `parent`: an earlier part's index): the part is placed
 in that part's frame, after its animation and transform, so it follows
 the parent's motion with its own on top. A jointed arm is a chain of
@@ -298,6 +341,8 @@ the parent's motion with its own on top. A jointed arm is a chain of
 models hung from them; the client multiplies the chain each frame, so
 the plugin keys each joint's angle (from Java's own angle maths) and is
 called again only when the target changes.
+The index counts from the rig's first part: a helper that returns its own
+`Vec` for a rig that already has parts must add their number.
 
 Retexture (optional, `retexture`: `{from: to}` sprite ids): quads drawn
 from sprite `from` draw the same texels of `to` (Java's `Material` swaps:
@@ -377,6 +422,7 @@ Data crosses as UTF-8 JSON in the plugin's memory.
 | `torch_init` | `() -> i64` | the `Registration` JSON, as `ptr << 32 \| len` |
 | `torch_block_entity` | `(ptr: i32, len: i32) -> i64` | a `BlockEntityView` in, a `Rig` out (same packing) |
 | `torch_entity` | `(ptr: i32, len: i32) -> i64` | an `EntityView` in, a `Rig` out |
+| `torch_animate_entity` | `(ptr: i32, len: i32) -> i64` | an `EntityView` in, an `EntityPose` out |
 | `torch_payload` | `(ptr: i32, len: i32) -> i64` | the channel's length (u16, big-endian), the channel, then the data in; a `Redraw` out |
 | `torch_block_tint` | `(ptr: i32, len: i32) -> i64` | a `BlockStateView` in, a `Tint` out |
 | `torch_tick` | `(ptr: i32, len: i32) -> i64` | a `BlockEntityView` in, the `Rig` after one tick out |

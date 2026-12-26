@@ -3,8 +3,9 @@
 //! it describes. Plugins answer when something changes (`store::tick`);
 //! the client plays their animations every frame (`render`).
 //!
-//! Version 1 handles block entity visuals. The guest side, and the types
-//! both sides share, are `crates/torch-mod-api`.
+//! The guest side, and the types both sides share, are
+//! `crates/torch-mod-api`. A new connection starts every plugin afresh
+//! ([`reset_plugins`]).
 
 mod render;
 mod runtime;
@@ -24,6 +25,8 @@ struct Loaded {
     wasm: Vec<u8>,
     /// Calls that failed; at `MAX_FAILURES` the plugin is off.
     failures: u32,
+    /// Called since it last started: a reset has state to drop.
+    used: bool,
 }
 
 /// Failed calls after which a plugin is off for the session: a stuck one
@@ -42,6 +45,7 @@ impl Loaded {
         if self.failures >= MAX_FAILURES {
             return None;
         }
+        self.used = true;
         match call(&mut self.runtime) {
             Ok(value) => Some(value),
             Err(e) => {
@@ -54,15 +58,23 @@ impl Loaded {
                         self.name
                     );
                 } else {
-                    match runtime::Runtime::load(&self.name, &self.wasm) {
-                        Ok(fresh) => self.runtime = fresh,
-                        Err(e) => {
-                            crate::log_warn!("modapi", "{}: restart failed: {e}", self.name);
-                            self.failures = MAX_FAILURES;
-                        }
-                    }
+                    self.restart();
                 }
                 None
+            }
+        }
+    }
+
+    /// A fresh instance from its wasm: all its state gone.
+    fn restart(&mut self) {
+        match runtime::Runtime::load(&self.name, &self.wasm) {
+            Ok(fresh) => {
+                self.runtime = fresh;
+                self.used = false;
+            }
+            Err(e) => {
+                crate::log_warn!("modapi", "{}: restart failed: {e}", self.name);
+                self.failures = MAX_FAILURES;
             }
         }
     }
@@ -84,6 +96,8 @@ struct Plugins {
     tinted: HashMap<String, usize>,
     /// Entity type id to the plugin that draws it.
     entities: HashMap<String, usize>,
+    /// Of those, the types their plugin poses every tick.
+    animated: std::collections::HashSet<String>,
     /// Mod packet channel to the plugins that list it, in load order.
     channels: HashMap<String, Vec<usize>>,
     /// Menu type id to the plugin that draws its screen.
@@ -100,6 +114,8 @@ struct Plugins {
     keys: Vec<(torch_mod_api::KeyBinding, usize)>,
     /// Item tints asked so far.
     item_tints: Mutex<HashMap<String, Vec<u32>>>,
+    /// Per-stack tints asked so far, by item and its components' JSON.
+    stack_tints: Mutex<HashMap<(String, String), Vec<u32>>>,
     /// Tints asked so far, by modded table generation and state id.
     tints: Mutex<HashMap<(u32, u16), torch_mod_api::Tint>>,
 }
@@ -165,6 +181,11 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                 for kind in &registration.entities {
                     out.entities.entry(kind.clone()).or_insert(index);
                 }
+                for kind in &registration.animated_entities {
+                    if out.entities.get(kind) == Some(&index) {
+                        out.animated.insert(kind.clone());
+                    }
+                }
                 for channel in &registration.channels {
                     let readers = out.channels.entry(channel.clone()).or_default();
                     if !readers.contains(&index) {
@@ -198,12 +219,82 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                     runtime,
                     wasm,
                     failures: 0,
+                    used: false,
                 }));
             }
             Err(e) => crate::log_warn!("modapi", "{name}: plugin not loaded: {e}"),
         }
     }
     *PLUGINS.write() = out;
+}
+
+/// A new connection or server switch (not a respawn): every plugin starts
+/// afresh from its wasm, as Java's client state is per connection, and the
+/// answers kept from the last server are dropped. Turned-off plugins get
+/// another chance. Routes stay: the same wasm registers the same.
+pub fn reset_plugins() {
+    let plugins = PLUGINS.read();
+    for loaded in &plugins.loaded {
+        let mut loaded = loaded.lock();
+        if loaded.used || loaded.failures > 0 {
+            loaded.failures = 0;
+            loaded.restart();
+        }
+    }
+    plugins.tints.lock().clear();
+    plugins.item_tints.lock().clear();
+    plugins.stack_tints.lock().clear();
+    REDRAW_ENTITIES.lock().clear();
+}
+
+/// A stack as plugins see it, its components as the client decoded them.
+pub fn item_view(stack: &azalea_inventory::ItemStack) -> Option<torch_mod_api::ItemView> {
+    let azalea_inventory::ItemStack::Present(d) = stack else {
+        return None;
+    };
+    let id = crate::items::stack_id(d);
+    let mut components = serde_json::to_value(&d.component_patch).unwrap_or_default();
+    lift_mod_values(&d.component_patch, &mut components);
+    Some(torch_mod_api::ItemView {
+        item: if id.contains(':') {
+            id.to_owned()
+        } else {
+            format!("minecraft:{id}")
+        },
+        count: d.count.max(0) as u32,
+        // An empty patch is no components.
+        components: match components {
+            serde_json::Value::Object(m) if m.is_empty() => serde_json::Value::Null,
+            other => other,
+        },
+    })
+}
+
+/// Mods' own component values, which ride in `custom_data` under
+/// `protocol::MOD_VALUES` (azalea's stack has no slot for them), back
+/// out under their own ids.
+fn lift_mod_values(
+    patch: &azalea_inventory::DataComponentPatch,
+    components: &mut serde_json::Value,
+) {
+    use azalea_inventory::components::CustomData;
+    let key = crate::protocol::MOD_VALUES;
+    let Some(text) = patch.get::<CustomData>().and_then(|c| c.nbt.string(key)) else {
+        return;
+    };
+    let Ok(serde_json::Value::Object(mods)) = serde_json::from_str(&text.to_str()) else {
+        return;
+    };
+    let serde_json::Value::Object(map) = components else {
+        return;
+    };
+    if let Some(serde_json::Value::Object(data)) = map.get_mut("minecraft:custom_data") {
+        data.remove(key);
+        if data.is_empty() {
+            map.remove("minecraft:custom_data");
+        }
+    }
+    map.extend(mods);
 }
 
 /// Input on a plugin's screen: what the plugin does about it.
@@ -350,6 +441,27 @@ pub fn draws_entity(kind: &str) -> bool {
     PLUGINS.read().entities.contains_key(kind)
 }
 
+/// Whether a plugin poses `kind` entities every tick.
+pub fn animates_entity(kind: &str) -> bool {
+    PLUGINS.read().animated.contains(kind)
+}
+
+/// An entity's pose this tick (`Plugin::animate_entity`); `None` when no
+/// plugin poses its type or the call failed.
+fn animate_entity(view: &torch_mod_api::EntityView) -> Option<torch_mod_api::EntityPose> {
+    let plugins = PLUGINS.read();
+    if !plugins.animated.contains(&view.kind) {
+        return None;
+    }
+    let index = *plugins.entities.get(&view.kind)?;
+    let input = serde_json::to_vec(view).ok()?;
+    plugins.run(
+        index,
+        || format!("pose of {} #{}", view.kind, view.id),
+        |r| r.animate_entity(&input),
+    )
+}
+
 /// What a drawing hook answers: `None` when no plugin registered the type,
 /// `Some(None)` when its plugin failed (logged) or is off.
 type Drawn = Option<Option<torch_mod_api::Rig>>;
@@ -406,6 +518,7 @@ pub fn item_tints(item: &str) -> Option<Vec<u32>> {
     let view = torch_mod_api::ItemView {
         item: item.to_owned(),
         count: 1,
+        ..Default::default()
     };
     let input = serde_json::to_vec(&view).ok()?;
     let tints = plugins
@@ -420,6 +533,48 @@ pub fn item_tints(item: &str) -> Option<Vec<u32>> {
         .lock()
         .insert(item.to_owned(), tints.clone());
     Some(tints)
+}
+
+/// Distinct stacks whose tints are kept; past it the cache starts over.
+const STACK_TINTS: usize = 512;
+
+/// The colours a plugin gives this stack, asked with its components (a
+/// dyed backpack's), when they differ from the item's own
+/// ([`item_tints`]): drawn through `modded::tints_key`. A stack with no
+/// components, or an item no plugin tints, costs a map lookup.
+pub fn stack_tints(stack: &azalea_inventory::ItemStack) -> Option<Box<[u32]>> {
+    let azalea_inventory::ItemStack::Present(d) = stack else {
+        return None;
+    };
+    if d.component_patch.iter().next().is_none() {
+        return None;
+    }
+    let id = crate::items::stack_id(d);
+    let index = *PLUGINS.read().tinted_items.get(id)?;
+    let view = item_view(stack)?;
+    let key = (id.to_owned(), view.components.to_string());
+    let cached = PLUGINS.read().stack_tints.lock().get(&key).cloned();
+    let tints = match cached {
+        Some(tints) => tints,
+        None => {
+            let input = serde_json::to_vec(&view).ok()?;
+            let plugins = PLUGINS.read();
+            let tints = plugins
+                .run(
+                    index,
+                    || format!("tints of a {id} stack"),
+                    |r| r.item_tints(&input),
+                )
+                .unwrap_or_default();
+            let mut cache = plugins.stack_tints.lock();
+            if cache.len() >= STACK_TINTS {
+                cache.clear();
+            }
+            cache.insert(key, tints.clone());
+            tints
+        }
+    };
+    (!tints.is_empty() && Some(&tints) != item_tints(id).as_ref()).then(|| tints.into())
 }
 
 /// The tint a plugin gives a modded block state (`Plugin::block_tint`), or
@@ -514,6 +669,7 @@ mod tests {
             runtime: runtime::Runtime::load("example", EXAMPLE).unwrap(),
             wasm: EXAMPLE.to_vec(),
             failures: 0,
+            used: false,
         };
         let fail = |_: &mut runtime::Runtime| Err::<(), _>("trap".to_owned());
         loaded.run(|| "a call".into(), fail);
@@ -537,7 +693,7 @@ mod tests {
         runtime.key(view.to_string().as_bytes()).unwrap();
         let sent = runtime.take_sent();
         let mut body = torch_mod_api::buf::Writer::new();
-        body.string("key.example.honk").bool(false);
+        body.string("key.example.honk").bool(false).bool(false);
         assert_eq!(sent, [("example:honk".to_owned(), body.into_bytes())]);
     }
 
@@ -661,7 +817,8 @@ mod tests {
         let view =
             serde_json::json!({"type": "example:drone", "id": 7, "width": 1.0, "height": 0.5});
         let rig = runtime.entity(view.to_string().as_bytes()).unwrap();
-        assert_eq!(rig.parts.len(), 1);
+        assert_eq!(rig.parts.len(), 2);
+        assert_eq!(rig.parts[1].name.as_deref(), Some("rotor"));
         let torch_mod_api::Geometry::Cuboid { from, to, .. } = &rig.parts[0].geometry else {
             panic!("{:?}", rig.parts[0].geometry);
         };
@@ -736,6 +893,11 @@ mod tests {
             slots: 38,
             window: [427, 240],
             player_start: Some(2),
+            items: vec![Some(torch_mod_api::ItemView {
+                item: "minecraft:iron_ore".into(),
+                count: 3,
+                ..Default::default()
+            })],
         };
         let input = serde_json::to_vec(&view).unwrap();
         let screen = runtime.screen(&input).unwrap().unwrap();
@@ -744,6 +906,79 @@ mod tests {
         // The arrow, half full.
         assert_eq!(screen.background[1].width, 12);
         assert_eq!(screen.texts[0].text, "1 64 -2");
+        // The input slot's stack reached the plugin.
+        assert_eq!(screen.texts[1].text, "minecraft:iron_ore x3");
+    }
+
+    #[test]
+    fn the_example_drone_is_posed_from_its_walk_and_age() {
+        let mut runtime = runtime::Runtime::load("example", EXAMPLE).unwrap();
+        assert_eq!(runtime.registration.animated_entities, ["example:drone"]);
+        let view = torch_mod_api::EntityView {
+            kind: "example:drone".into(),
+            id: 7,
+            limb_swing_amount: 0.5,
+            head_pitch: 10.0,
+            age: 5.0,
+            ..Default::default()
+        };
+        let pose = runtime
+            .animate_entity(&serde_json::to_vec(&view).unwrap())
+            .unwrap();
+        assert_eq!(pose.parts["body"].rotate[0], 20.0);
+        assert_eq!(pose.parts["rotor"].rotate[1], 180.0);
+    }
+
+    #[test]
+    fn a_dyed_stack_reaches_plugins_with_its_components() {
+        use azalea_inventory::components::DyedColor;
+        let stack =
+            azalea_inventory::ItemStack::from(azalea_registry::builtin::ItemKind::LeatherHelmet)
+                .with_component(DyedColor { rgb: 0x12_3456 });
+        let view = item_view(&stack).unwrap();
+        assert_eq!(view.item, "minecraft:leather_helmet");
+        assert_eq!(view.components["minecraft:dyed_color"], 0x12_3456);
+        let mut runtime = runtime::Runtime::load("example", EXAMPLE).unwrap();
+        let tints = runtime
+            .item_tints(&serde_json::to_vec(&view).unwrap())
+            .unwrap();
+        assert_eq!(tints[0], 0x12_3456);
+        // No patch: no components.
+        let plain = azalea_inventory::ItemStack::from(azalea_registry::builtin::ItemKind::Stone);
+        assert!(item_view(&plain).unwrap().components.is_null());
+    }
+
+    #[test]
+    fn a_new_server_starts_plugins_afresh() {
+        load(vec![("example".into(), EXAMPLE.to_vec())]);
+        let drone = torch_mod_api::EntityView {
+            kind: "example:drone".into(),
+            id: 7,
+            width: 1.0,
+            height: 0.5,
+            ..Default::default()
+        };
+        let tint = || {
+            let rig = entity(&drone).unwrap().unwrap();
+            match &rig.parts[0].geometry {
+                torch_mod_api::Geometry::Cuboid { tint, .. } => *tint,
+                other => panic!("{other:?}"),
+            }
+        };
+        // Painted red by the last server's packet.
+        let mut data = vec![7u8];
+        data.extend(0xFFFF_0000u32.to_be_bytes());
+        on_payload("example:paint", &data);
+        assert_eq!(tint(), 0xFFFF_0000);
+        PLUGINS
+            .read()
+            .item_tints
+            .lock()
+            .insert("example:drone_egg".into(), vec![1]);
+        reset_plugins();
+        // The new server's plugin knows nothing of it.
+        assert_eq!(tint(), 0xFFFF_FFFF);
+        assert!(PLUGINS.read().item_tints.lock().is_empty());
     }
 
     #[test]

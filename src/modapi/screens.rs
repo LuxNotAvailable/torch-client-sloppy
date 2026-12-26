@@ -12,6 +12,24 @@ static OPEN_DATA: Mutex<Vec<(i32, Vec<u8>)>> = Mutex::new(Vec::new());
 /// The open modded screen and what its layout was asked with.
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 
+/// The open menu's stacks as azalea holds them (set each tick), and a
+/// count bumped when they change.
+static MENU: Mutex<(u64, Vec<azalea_inventory::ItemStack>)> = Mutex::new((0, Vec::new()));
+
+/// This tick's open menu (the player's inventory when none is open).
+pub(crate) fn set_menu(slots: Vec<azalea_inventory::ItemStack>) {
+    let mut menu = MENU.lock();
+    if menu.1 != slots {
+        menu.0 = menu.0.wrapping_add(1);
+        menu.1 = slots;
+    }
+}
+
+/// Menu slot `index`'s stack as plugins see it; `None` when empty.
+pub(crate) fn menu_item(index: usize) -> Option<torch_mod_api::ItemView> {
+    MENU.lock().1.get(index).and_then(super::item_view)
+}
+
 /// A plugin asked for its open screen again (`Redraw::screen`).
 static REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -20,15 +38,16 @@ struct Open {
     kind: u32,
     extra: Vec<u8>,
     title: String,
-    /// The menu's data, slot count, GUI size and player slots' start the
-    /// screen was asked with.
-    asked: Option<(Vec<i32>, usize, [i32; 2], Option<usize>)>,
+    /// The menu's data, slot count, GUI size, player slots' start and
+    /// items' change count the screen was asked with.
+    asked: Option<(Vec<i32>, usize, [i32; 2], Option<usize>, u64)>,
     screen: Option<Arc<torch_mod_api::Screen>>,
 }
 
 impl Open {
     fn view(&self) -> Option<torch_mod_api::ScreenView> {
-        let (data, slots, window, player_start) = self.asked.clone().unwrap_or_default();
+        let (data, slots, window, player_start, _) = self.asked.clone().unwrap_or_default();
+        let items = MENU.lock().1.iter().map(super::item_view).collect();
         Some(torch_mod_api::ScreenView {
             menu: crate::protocol::modded_menu(self.kind)?.to_owned(),
             title: self.title.clone(),
@@ -37,6 +56,7 @@ impl Open {
             slots,
             window,
             player_start,
+            items,
         })
     }
 }
@@ -60,9 +80,9 @@ pub(crate) fn take_open_data(window: i32) -> Option<Vec<u8>> {
 
 /// The plugin's screen for the open modded menu (`kind`, the server's
 /// menu type id), or `None` for the client's plain grid. Asks the plugin
-/// again when the menu's data, its slot count, the GUI's size or where the
-/// player's slots start (`player`, once found) change, or the plugin asked
-/// to be ([`refresh`]).
+/// again when the menu's data, its slot count, its items, the GUI's size or
+/// where the player's slots start (`player`, once found) change, or the
+/// plugin asked to be ([`refresh`]).
 pub(crate) fn current(
     window: i32,
     kind: u32,
@@ -89,7 +109,7 @@ pub(crate) fn current(
         });
     }
     let open = guard.as_mut()?;
-    let inputs = (data.to_vec(), slots, gui, player);
+    let inputs = (data.to_vec(), slots, gui, player, MENU.lock().0);
     let refresh = REFRESH.swap(false, std::sync::atomic::Ordering::Relaxed);
     if open.asked.as_ref() == Some(&inputs) && !refresh {
         return open.screen.clone();
@@ -158,6 +178,7 @@ pub(crate) fn player_start() -> Option<(i32, usize)> {
 pub(crate) fn reset() {
     OPEN_DATA.lock().clear();
     *OPEN.lock() = None;
+    *MENU.lock() = (0, Vec::new());
 }
 
 /// Tests: `screen` as a plugin's answer for `window`, no GUI needed.
@@ -185,5 +206,20 @@ mod tests {
         assert_eq!(take_open_data(91), Some(vec![3]));
         assert_eq!(take_open_data(91), None);
         assert_eq!(take_open_data(92), Some(vec![2]));
+    }
+
+    #[test]
+    fn menu_stacks_count_their_changes_and_read_as_items() {
+        use azalea_inventory::ItemStack;
+        use azalea_registry::builtin::ItemKind;
+        let stone = || vec![ItemStack::Empty, ItemStack::from(ItemKind::Stone)];
+        set_menu(stone());
+        let before = MENU.lock().0;
+        set_menu(stone());
+        assert_eq!(MENU.lock().0, before);
+        assert_eq!(menu_item(1).unwrap().item, "minecraft:stone");
+        assert_eq!(menu_item(0), None);
+        set_menu(vec![ItemStack::Empty]);
+        assert_ne!(MENU.lock().0, before);
     }
 }

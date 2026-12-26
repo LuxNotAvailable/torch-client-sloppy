@@ -36,6 +36,57 @@ struct LiveEntity {
     root: Entity,
     parts: Vec<LivePart>,
     joints: Vec<Joint>,
+    /// Its rig's parts' names and transforms, before any pose.
+    rest: Vec<(Option<String>, torch_mod_api::Transform)>,
+    /// Last tick's pose and this tick's, blended each frame
+    /// (`Plugin::animate_entity`).
+    poses: Option<(torch_mod_api::EntityPose, torch_mod_api::EntityPose)>,
+}
+
+/// An entity as a plugin sees it, at `partial` of the tick.
+fn entity_view(
+    anim: &crate::entities::feed::EntityAnim,
+    kind: &str,
+    size: crate::entities::modded::Size,
+    partial: f32,
+    game_time: u64,
+) -> torch_mod_api::EntityView {
+    let state = anim.sample(partial);
+    let (old, now, _) = anim.pose_pair();
+    torch_mod_api::EntityView {
+        kind: kind.to_owned(),
+        id: anim.id,
+        width: size.width,
+        height: size.height,
+        time: game_time as i64,
+        data: super::entity_data(anim.id),
+        limb_swing: state.walk_pos,
+        limb_swing_amount: state.walk_speed,
+        head_yaw: state.y_rot,
+        head_pitch: state.x_rot,
+        body_yaw: if anim.is_living() {
+            state.body_rot
+        } else {
+            anim.look(partial).0
+        },
+        age: state.age_ticks,
+        partial_tick: partial,
+        hurt_time: anim.hurt_time(),
+        death_time: state.death_time,
+        velocity: [0, 1, 2].map(|i| now[i] - old[i]),
+        on_ground: anim.on_ground(),
+        baby: anim.is_baby(),
+    }
+}
+
+/// What a rig is turned by: `yBodyRot` for a living entity (Java's
+/// `LivingEntityRenderer`), else its yaw.
+fn body_yaw(anim: &crate::entities::feed::EntityAnim, partial: f32) -> f32 {
+    if anim.is_living() {
+        anim.sample(partial).body_rot
+    } else {
+        anim.look(partial).0
+    }
 }
 
 /// A rig part as its children see it ([`Part::parent`]): where it is, how
@@ -158,6 +209,8 @@ struct Live {
     lights: crate::lighting::lightmap::LightCells,
     /// Entities a plugin draws, by entity id.
     entities: HashMap<i32, LiveEntity>,
+    /// The game tick entities were last posed for.
+    posed_tick: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,18 +454,41 @@ fn sync_entity_rigs(
     let light_map = crate::client::worldsync::light_map().read();
     live.lights.begin(&lightmap.current);
     let dirs = diffuse_lights(crate::client::dimension::current());
+    // Poses are asked once a tick, as each tick ends (partial 1).
+    let new_tick = live.posed_tick != view.game_time;
+    live.posed_tick = view.game_time;
+    let player = Vec3::from(view.player_pos);
     for (id, (index, name)) in &drawn {
         let anim = &view.entities[*index];
         let pos = anim.position(view.partial);
-        let (yaw, _) = anim.look(view.partial);
         // +Z (the rig's front) turned to where the entity faces.
-        let root_at = Transform::from_translation(Vec3::from(pos))
-            .with_rotation(Quat::from_rotation_y((-yaw).to_radians()));
-        if let Some(e) = live.entities.get(id) {
+        let root_at = Transform::from_translation(Vec3::from(pos)).with_rotation(
+            Quat::from_rotation_y((-body_yaw(anim, view.partial)).to_radians()),
+        );
+        let size = crate::entities::modded::size(name).unwrap_or(crate::entities::modded::FALLBACK);
+        let posed =
+            super::animates_entity(name) && Vec3::from(pos).distance(player) < DRAW_DISTANCE;
+        let pose_now =
+            || super::animate_entity(&entity_view(anim, name, size, 1.0, view.game_time));
+        if let Some(e) = live.entities.get_mut(id) {
             if let Ok(mut t) = roots.get_mut(e.root) {
                 *t = root_at;
             }
-            for part in e.parts.iter().filter(|p| chain_moves(&e.joints, p.index)) {
+            if posed && (new_tick || e.poses.is_none()) {
+                let pose = pose_now().unwrap_or_default();
+                let last = e.poses.take().map_or_else(|| pose.clone(), |(_, cur)| cur);
+                e.poses = Some((last, pose));
+            }
+            if let Some((last, cur)) = e.poses.take() {
+                pose_parts(e, &last, &cur, view.partial);
+                e.poses = Some((last, cur));
+            }
+            let all = e.poses.is_some();
+            for part in e
+                .parts
+                .iter()
+                .filter(|p| all || chain_moves(&e.joints, p.index))
+            {
                 if let Ok(mut t) = part_transforms.get_mut(part.entity) {
                     let frame = frame_of(&e.joints, part.index, ticks);
                     *t = place([0; 3], frame, part.transform).mul_transform(part.display);
@@ -420,15 +496,7 @@ fn sync_entity_rigs(
             }
             continue;
         }
-        let size = crate::entities::modded::size(name).unwrap_or(crate::entities::modded::FALLBACK);
-        let entity_view = torch_mod_api::EntityView {
-            kind: (*name).to_owned(),
-            id: *id,
-            width: size.width,
-            height: size.height,
-            time: view.game_time as i64,
-            data: super::entity_data(*id),
-        };
+        let entity_view = entity_view(anim, name, size, view.partial, view.game_time);
         let rig = match super::entity(&entity_view) {
             Some(rig) => rig.unwrap_or_default(),
             None => continue,
@@ -458,14 +526,54 @@ fn sync_entity_rigs(
             ([0; 3], Some(root)),
             ticks,
         );
-        live.entities.insert(
-            *id,
-            LiveEntity {
-                root,
-                parts,
-                joints: joints(&rig.parts),
-            },
-        );
+        let mut e = LiveEntity {
+            root,
+            parts,
+            joints: joints(&rig.parts),
+            rest: rig
+                .parts
+                .iter()
+                .map(|p| (p.name.clone(), p.transform))
+                .collect(),
+            poses: None,
+        };
+        // Posed from its first frame, not a tick later.
+        if posed && let Some(pose) = pose_now() {
+            pose_parts(&mut e, &pose, &pose, view.partial);
+            for part in &e.parts {
+                commands.entity(part.entity).insert(
+                    place(
+                        [0; 3],
+                        frame_of(&e.joints, part.index, ticks),
+                        part.transform,
+                    )
+                    .mul_transform(part.display),
+                );
+            }
+            e.poses = Some((pose.clone(), pose));
+        }
+        live.entities.insert(*id, e);
+    }
+}
+
+/// An entity's named parts at `t` of the way from pose `last` to `cur`;
+/// a part a pose leaves out is at its rig transform.
+fn pose_parts(
+    e: &mut LiveEntity,
+    last: &torch_mod_api::EntityPose,
+    cur: &torch_mod_api::EntityPose,
+    t: f32,
+) {
+    for (i, (name, rest)) in e.rest.iter().enumerate() {
+        let Some(name) = name else { continue };
+        let at = |p: &torch_mod_api::EntityPose| p.parts.get(name).copied().unwrap_or(*rest);
+        let shown = blend(at(last), at(cur), t);
+        if let Some(j) = e.joints.get_mut(i) {
+            j.transform = shown;
+        }
+        for part in e.parts.iter_mut().filter(|p| p.index == i) {
+            part.transform = shown;
+        }
     }
 }
 
@@ -748,21 +856,21 @@ fn motion(animation: &Animation, ticks: f64) -> Affine3A {
 }
 
 /// A keyed angle at `ticks`: straight between keys, held past either end.
-fn keyed(keys: &[[f32; 2]], ticks: f64) -> f32 {
+fn keyed(keys: &[[f64; 2]], ticks: f64) -> f32 {
     let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
         return 0.0;
     };
-    if ticks <= f64::from(first[0]) {
-        return first[1];
+    if ticks <= first[0] {
+        return first[1] as f32;
     }
     for w in keys.windows(2) {
         let (a, b) = (w[0], w[1]);
-        if ticks < f64::from(b[0]) {
-            let t = ((ticks - f64::from(a[0])) / f64::from((b[0] - a[0]).max(1e-6))) as f32;
-            return a[1] + (b[1] - a[1]) * t.clamp(0.0, 1.0);
+        if ticks < b[0] {
+            let t = ((ticks - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
+            return (a[1] + (b[1] - a[1]) * t) as f32;
         }
     }
-    last[1]
+    last[1] as f32
 }
 
 /// How far through its period `ticks` is, 0 to 1.
@@ -772,20 +880,19 @@ fn cycle(ticks: f64, period: f32) -> f32 {
 
 /// Where a path is at `ticks`: straight between its points, held past
 /// either end.
-fn path_at(points: &[[f32; 4]], ticks: f64) -> [f32; 3] {
-    let at = |p: &[f32; 4]| [p[1], p[2], p[3]];
+fn path_at(points: &[[f64; 4]], ticks: f64) -> [f32; 3] {
+    let at = |p: &[f64; 4]| [p[1] as f32, p[2] as f32, p[3] as f32];
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
         return [0.0; 3];
     };
-    if ticks <= f64::from(first[0]) {
+    if ticks <= first[0] {
         return at(first);
     }
     for leg in points.windows(2) {
         let (a, b) = (&leg[0], &leg[1]);
-        if ticks < f64::from(b[0]) {
-            let t = ((ticks - f64::from(a[0])) / f64::from((b[0] - a[0]).max(1e-6))).clamp(0.0, 1.0)
-                as f32;
-            return std::array::from_fn(|i| a[i + 1] + (b[i + 1] - a[i + 1]) * t);
+        if ticks < b[0] {
+            let t = ((ticks - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
+            return std::array::from_fn(|i| (a[i + 1] + (b[i + 1] - a[i + 1]) * t) as f32);
         }
     }
     at(last)
@@ -1294,6 +1401,48 @@ mod tests {
         assert_eq!(keyed(&keys, 120.0), 67.5);
         assert_eq!(keyed(&keys, 900.0), 45.0);
         assert_eq!(keyed(&[], 1.0), 0.0);
+        // Past f32's 2^24 ticks (ten days) a half-tick still counts.
+        let late = 40_000_000.0;
+        assert_eq!(keyed(&[[late, 0.0], [late + 1.0, 90.0]], late + 0.5), 45.0);
+    }
+
+    #[test]
+    fn a_pose_blends_named_parts_and_leaves_the_rest() {
+        use torch_mod_api::{EntityPose, Transform};
+        let turned = |deg: f32| Transform {
+            rotate: [deg, 0.0, 0.0],
+            ..Default::default()
+        };
+        let part = |index| LivePart {
+            entity: Entity::PLACEHOLDER,
+            index,
+            flat: false,
+            transform: Transform::default(),
+            display: bevy::prelude::Transform::IDENTITY,
+            scroll: None,
+        };
+        let mut e = LiveEntity {
+            root: Entity::PLACEHOLDER,
+            parts: vec![part(0), part(1)],
+            joints: joints(&[
+                torch_mod_api::Part::joint(Transform::default()),
+                torch_mod_api::Part::joint(Transform::default()),
+            ]),
+            rest: vec![
+                (Some("head".into()), Transform::default()),
+                (None, turned(5.0)),
+            ],
+            poses: None,
+        };
+        let (mut last, mut cur) = (EntityPose::default(), EntityPose::default());
+        last.set("head", turned(0.0));
+        cur.set("head", turned(40.0));
+        cur.set("missing", turned(90.0));
+        pose_parts(&mut e, &last, &cur, 0.25);
+        assert!((e.parts[0].transform.rotate[0] - 10.0).abs() < 1e-3);
+        assert!((e.joints[0].transform.rotate[0] - 10.0).abs() < 1e-3);
+        // The unnamed part keeps what it had.
+        assert_eq!(e.parts[1].transform, Transform::default());
     }
 
     #[test]
@@ -1302,7 +1451,7 @@ mod tests {
         let turn = |pivot: [f32; 3], degrees: f32| Animation::Turn {
             axis: [0.0, 1.0, 0.0],
             pivot,
-            keys: vec![[0.0, degrees]],
+            keys: vec![[0.0, f64::from(degrees)]],
         };
         let cube = || {
             Part::of(Geometry::Block {

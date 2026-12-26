@@ -80,6 +80,7 @@ pub(super) struct Runtime {
     block_entity: Option<TypedFunc<(i32, i32), i64>>,
     block_tint: Option<TypedFunc<(i32, i32), i64>>,
     entity: Option<TypedFunc<(i32, i32), i64>>,
+    animate_entity: Option<TypedFunc<(i32, i32), i64>>,
     payload: Option<TypedFunc<(i32, i32), i64>>,
     screen: Option<TypedFunc<(i32, i32), i64>>,
     item_tints: Option<TypedFunc<(i32, i32), i64>>,
@@ -277,6 +278,9 @@ impl Runtime {
         let entity = instance
             .get_typed_func::<(i32, i32), i64>(&store, "torch_entity")
             .ok();
+        let animate_entity = instance
+            .get_typed_func::<(i32, i32), i64>(&store, "torch_animate_entity")
+            .ok();
         let payload = instance
             .get_typed_func::<(i32, i32), i64>(&store, "torch_payload")
             .ok();
@@ -309,6 +313,7 @@ impl Runtime {
             block_entity,
             block_tint,
             entity,
+            animate_entity,
             payload,
             screen,
             item_tints,
@@ -419,6 +424,22 @@ impl Runtime {
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
         let bytes = self.take_result(packed?)?;
         serde_json::from_slice(&bytes).map_err(|e| format!("its entity rig: {e}"))
+    }
+
+    /// An entity's pose for this tick, from its view as JSON.
+    pub(super) fn animate_entity(
+        &mut self,
+        view: &[u8],
+    ) -> Result<torch_mod_api::EntityPose, String> {
+        let func = self
+            .animate_entity
+            .ok_or("it has no torch_animate_entity")?;
+        let (ptr, len) = self.put(view)?;
+        let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
+        let free = self.free;
+        let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
+        let bytes = self.take_result(packed?)?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("its entity pose: {e}"))
     }
 
     /// A menu's screen, from its view as JSON; `None` for the client's own.
