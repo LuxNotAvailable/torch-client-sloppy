@@ -75,6 +75,9 @@ The registration also lists:
   its block model, and the plugin's parts draw over it (a tank's fluid).
   States the mod renders as `ENTITYBLOCK_ANIMATED` (a sliding door while it
   moves) never draw their block model once a plugin draws their type.
+- `sees`: by type, NBT keys holding a block's position relative to the
+  block entity (`{"mymod:signal": ["TargetTrack"]}`). `block_at` and
+  `block_entity_at` answer for that block too, however far it is.
 - `sprites`: textures the plugin's cuboids use that no block model does
   (a fluid's still sprite), so the client puts them in its atlas.
 - `tinted_blocks`: blocks whose tinted model faces (`tintindex`) the
@@ -421,7 +424,7 @@ Views read like Java's objects: `view.block_pos()`,
 | `log(ptr, len)` | writes a UTF-8 line to the client log, tagged with the mod |
 | `send(channel_ptr, channel_len, data_ptr, data_len)` | queues a packet to the server on `channel` (the mod's namespace or one of its `channels`; others are refused and logged), sent next tick |
 | `block_at(x, y, z, out_ptr, out_cap) -> len` | the block at a position as JSON (`{"block": ..., "props": {...}}`), for connection logic; writes nothing and returns the needed length if `out_cap` is too small. It sees the blocks within 2 of the block entity (a copy made before the call); farther ones return 0 |
-| `block_entity_at(x, y, z, out_ptr, out_cap) -> len` | the modded block entity at a position as JSON (`{"type": ..., "nbt": {...}}`), within the same 2 blocks. Sized as `block_at` |
+| `block_entity_at(x, y, z, out_ptr, out_cap) -> len` | the modded block entity at a position as JSON (`{"type": ..., "nbt": {...}}`), within the same 2 blocks or named by `sees`. Sized as `block_at` |
 | `player(out_ptr, out_cap) -> len` | the local player as JSON (`PlayerView`: `pos`, `yaw`, `pitch`, `selected`, `main_hand`, `off_hand`, `sneaking`, and `hit`, Java's `hitResult`: `{"kind": "block", "pos", "face", "at"}` or `{"kind": "entity", "id", "at"}`), as this game tick began; 0 out of a world. Sized as `block_at` |
 
 ### ABI

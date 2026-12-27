@@ -157,6 +157,8 @@ struct LivePart {
 
 struct LiveRig {
     rev: u64,
+    /// Its still parts are one mesh: moved ones need it drawn again.
+    merged: bool,
     /// The ticking frame its parts' transforms are from.
     frame: u64,
     /// The rig's recent transforms, blended across (Java's partial-tick
@@ -243,7 +245,10 @@ fn sync_rigs(
     };
     // Drop what's gone, changed, or out of reach.
     live.rigs.retain(|pos, rig| {
-        let keep = in_reach(pos) && rigs.get(pos).is_some_and(|p| p.rev == rig.rev);
+        let keep = in_reach(pos)
+            && rigs
+                .get(pos)
+                .is_some_and(|p| p.rev == rig.rev && !(rig.merged && p.frame != rig.frame));
         if !keep {
             for part in &rig.parts {
                 commands.entity(part.entity).despawn();
@@ -286,7 +291,8 @@ fn sync_rigs(
             let bright = live.lights.get(&lightmap.current, 15, 15);
             // Parts carrying history start where it puts them now.
             let mut shown = rig.parts.clone();
-            if placed.frames.len() > 1 {
+            let merge = placed.still && mergeable(&shown).len() >= MERGE_FROM;
+            if !merge && placed.frames.len() > 1 {
                 for (i, part) in shown.iter_mut().enumerate() {
                     if let Some(at) = transform_at(&placed.frames, i, ticks) {
                         part.transform = at.transform;
@@ -312,13 +318,19 @@ fn sync_rigs(
                 &shown,
                 (*pos, None),
                 ticks,
+                merge,
             );
             live.rigs.insert(
                 *pos,
                 LiveRig {
                     rev: *rev,
+                    merged: merge,
                     frame: placed.frame,
-                    frames: placed.frames.clone(),
+                    frames: if merge {
+                        Default::default()
+                    } else {
+                        placed.frames.clone()
+                    },
                     levels,
                     parts,
                     joints: joints(&shown),
@@ -533,6 +545,7 @@ fn sync_entity_rigs(
             &rig.parts,
             ([0; 3], Some(root)),
             ticks,
+            false,
         );
         let mut e = LiveEntity {
             root,
@@ -606,6 +619,115 @@ struct Assets3<'a> {
     items: Option<&'a mut crate::scene::item_assets::ItemAssets>,
 }
 
+/// Light levels, the light there, full bright, and the light directions.
+type PartLight = (
+    (u8, u8),
+    crate::lighting::lightmap::CellLight,
+    crate::lighting::lightmap::CellLight,
+    [Vec3; 2],
+);
+
+/// The block atlas's material for a layer at a light.
+fn block_material(
+    live: &mut Live,
+    a: &mut Assets3,
+    atlas: &Handle<Image>,
+    (levels, cell, bright, dirs): PartLight,
+    layer: torch_mod_api::Layer,
+    glowing: bool,
+) -> Handle<EntityMaterial> {
+    let (levels, light) = if glowing {
+        ((15, 15), bright)
+    } else {
+        (levels, cell)
+    };
+    live.materials
+        .entry((levels, layer, glowing))
+        .or_insert_with(|| {
+            let (mode, alpha, cutoff) = layer_modes(layer);
+            let lit = Lit {
+                tint: [1.0; 4],
+                light,
+                dirs,
+                overlay_alpha: 1.0,
+                overlay_white: false,
+                glint: false,
+            };
+            a.materials.add(EntityMaterial::new(
+                Some(atlas.clone()),
+                mode,
+                alpha,
+                cutoff,
+                lit,
+                0,
+            ))
+        })
+        .clone()
+}
+
+/// A still rig with this many still parts (a curve's rails) draws them as
+/// one mesh a layer.
+const MERGE_FROM: usize = 16;
+
+/// The parts that can share a mesh: solid block geometry that never moves.
+fn mergeable(parts: &[Part]) -> Vec<usize> {
+    let skeleton = joints(parts);
+    let solid = |p: &Part| {
+        p.scroll.is_none()
+            && p.layer == torch_mod_api::Layer::Cutout
+            && !matches!(
+                p.geometry,
+                Geometry::Item { .. } | Geometry::Text { .. } | Geometry::Joint
+            )
+    };
+    (0..parts.len())
+        .filter(|&i| solid(&parts[i]) && !chain_moves(&skeleton, i))
+        .collect()
+}
+
+/// `quads` placed by `at`.
+fn placed_quads(quads: &[BakedQuad], at: Affine3A) -> impl Iterator<Item = BakedQuad> + '_ {
+    let normals = at.matrix3.inverse().transpose();
+    quads.iter().map(move |q| {
+        let mut q = q.clone();
+        q.pos = q.pos.map(|p| at.transform_point3(Vec3::from(p)).into());
+        q.normal = (normals * Vec3::from(q.normal)).normalize_or_zero().into();
+        q
+    })
+}
+
+/// The merged parts' meshes, by whether they glow.
+fn merged_meshes(parts: &[Part], which: &[usize]) -> Vec<(bool, Mesh)> {
+    let skeleton = joints(parts);
+    // Each distinct look baked once.
+    let mut baked: HashMap<String, Option<(Vec<BakedQuad>, [f32; 4])>> = HashMap::new();
+    // Quads by glow and colour: a mesh has one colour.
+    let mut groups: Vec<((bool, [f32; 4]), Vec<BakedQuad>)> = Vec::new();
+    for &i in which {
+        let part = &parts[i];
+        let Some(key) = mesh_key(part, None) else {
+            continue;
+        };
+        let Some((quads, tint)) = baked.entry(key).or_insert_with(|| part_quads(part, None)) else {
+            continue;
+        };
+        let group = (part.glowing, *tint);
+        let at = frame_of(&skeleton, i, 0.0) * local(part.transform);
+        let g = groups.iter().position(|(g, _)| *g == group);
+        let g = g.unwrap_or_else(|| {
+            groups.push((group, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.extend(placed_quads(quads, at));
+    }
+    groups
+        .into_iter()
+        .filter_map(|((glowing, tint), quads)| {
+            Some((glowing, crate::entities::blockmodel::mesh_of(&quads, tint)?))
+        })
+        .collect()
+}
+
 /// Spawns a rig's parts, lit at `light` (levels, cell, directions), at
 /// `origin` (a block's corner) or, with a parent, in the parent's frame.
 fn spawn_parts(
@@ -613,15 +735,11 @@ fn spawn_parts(
     live: &mut Live,
     mut a: Assets3,
     atlas: &Handle<Image>,
-    light: (
-        (u8, u8),
-        crate::lighting::lightmap::CellLight,
-        crate::lighting::lightmap::CellLight,
-        [Vec3; 2],
-    ),
+    light: PartLight,
     rig_parts: &[Part],
     (origin, parent): ([i32; 3], Option<Entity>),
     ticks: f64,
+    merge: bool,
 ) -> Vec<LivePart> {
     // The light at the part, and full bright (glowing text).
     let (levels, cell, bright, dirs) = light;
@@ -635,7 +753,35 @@ fn spawn_parts(
     };
     let mut parts = Vec::with_capacity(rig_parts.len());
     let skeleton = joints(rig_parts);
+    let merged = if merge {
+        mergeable(rig_parts)
+    } else {
+        Vec::new()
+    };
+    for (glowing, mesh) in merged_meshes(rig_parts, &merged) {
+        let material = block_material(live, &mut a, atlas, light, Default::default(), glowing);
+        let entity = commands
+            .spawn((
+                Mesh3d(a.meshes.add(mesh)),
+                crate::draw::Material3d(material),
+                place(origin, Affine3A::IDENTITY, Default::default()),
+                Visibility::Inherited,
+                ModPart,
+            ))
+            .id();
+        parts.push(LivePart {
+            entity,
+            index: merged[0],
+            flat: false,
+            transform: Default::default(),
+            display: Transform::IDENTITY,
+            scroll: None,
+        });
+    }
     for (index, part) in rig_parts.iter().enumerate() {
+        if merged.binary_search(&index).is_ok() {
+            continue;
+        }
         let mut flat_sprite = false;
         let step = part.scroll.as_ref().and_then(|s| scroll_step(s, ticks));
         let (mesh, material, transform, display) = match &part.geometry {
@@ -722,23 +868,7 @@ fn spawn_parts(
                 let Some(mesh) = part_mesh(&mut live.meshes, a.meshes, part, step) else {
                     continue;
                 };
-                let levels = if part.glowing { (15, 15) } else { levels };
-                let material = live
-                    .materials
-                    .entry((levels, part.layer, part.glowing))
-                    .or_insert_with(|| {
-                        let (mode, alpha, cutoff) = layer_modes(part.layer);
-                        let light = if part.glowing { bright } else { cell };
-                        a.materials.add(EntityMaterial::new(
-                            Some(atlas.clone()),
-                            mode,
-                            alpha,
-                            cutoff,
-                            Lit { light, ..lit },
-                            0,
-                        ))
-                    })
-                    .clone();
+                let material = block_material(live, &mut a, atlas, light, part.layer, part.glowing);
                 (mesh, material, part.transform, Transform::IDENTITY)
             }
         };
@@ -945,17 +1075,10 @@ fn linear_rgb(rgb: u32) -> [f32; 3] {
     [16, 8, 0].map(|s| crate::util::mth::srgb_to_linear(((rgb >> s) & 0xFF) as f32 / 255.0))
 }
 
-/// The mesh for a part's geometry (at a scroll step), built once per
-/// distinct one.
-fn part_mesh(
-    cache: &mut HashMap<String, Option<Handle<Mesh>>>,
-    meshes: &mut Assets<Mesh>,
-    part: &Part,
-    step: Option<u32>,
-) -> Option<Handle<Mesh>> {
+/// What a part's mesh depends on (at a scroll step).
+fn mesh_key(part: &Part, step: Option<u32>) -> Option<String> {
     let mut key = serde_json::to_string(&part.geometry).ok()?;
-    let scroll = part.scroll.as_ref().zip(step);
-    if let Some((s, step)) = scroll {
+    if let Some((s, step)) = part.scroll.as_ref().zip(step) {
         key.push_str(&format!("|{}>{}@{step}", s.from, s.to));
     }
     for (from, to) in &part.retexture {
@@ -964,20 +1087,34 @@ fn part_mesh(
     if let Some(rgb) = part.tint {
         key.push_str(&format!("|#{rgb:06x}"));
     }
+    Some(key)
+}
+
+/// A part's quads (at a scroll step) and the colour they're multiplied by.
+fn part_quads(part: &Part, step: Option<u32>) -> Option<(Vec<BakedQuad>, [f32; 4])> {
+    let (quads, tint) = geometry_quads(&part.geometry)?;
+    let mut quads = retextured(quads, &part.retexture);
+    if let Some((s, step)) = part.scroll.as_ref().zip(step) {
+        quads = scrolled(&quads, s, step).unwrap_or(quads);
+    }
+    let [r, g, b] = part.tint.map_or([1.0; 3], linear_rgb);
+    Some((quads, [tint[0] * r, tint[1] * g, tint[2] * b, tint[3]]))
+}
+
+/// The mesh for a part's geometry (at a scroll step), built once per
+/// distinct one.
+fn part_mesh(
+    cache: &mut HashMap<String, Option<Handle<Mesh>>>,
+    meshes: &mut Assets<Mesh>,
+    part: &Part,
+    step: Option<u32>,
+) -> Option<Handle<Mesh>> {
+    let key = mesh_key(part, step)?;
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
-    let built = geometry_quads(&part.geometry)
-        .map(|(quads, tint)| (retextured(quads, &part.retexture), tint))
-        .map(|(quads, tint)| match scroll {
-            Some((s, step)) => (scrolled(&quads, s, step).unwrap_or(quads), tint),
-            None => (quads, tint),
-        })
-        .and_then(|(quads, mut tint)| {
-            let [r, g, b] = part.tint.map_or([1.0; 3], linear_rgb);
-            tint = [tint[0] * r, tint[1] * g, tint[2] * b, tint[3]];
-            crate::entities::blockmodel::mesh_of(&quads, tint)
-        })
+    let built = part_quads(part, step)
+        .and_then(|(quads, tint)| crate::entities::blockmodel::mesh_of(&quads, tint))
         .map(|mesh| meshes.add(mesh));
     cache.insert(key, built.clone());
     built
@@ -1511,6 +1648,47 @@ mod tests {
         // A parent later in the rig is ignored (no cycles).
         let looped = joints(&[cube().with_parent(1), cube()]);
         assert_eq!(looped[0].parent, None);
+    }
+
+    #[test]
+    fn only_still_solid_parts_share_a_mesh() {
+        let cube = || {
+            Part::of(Geometry::Block {
+                block: "minecraft:stone".into(),
+                props: Default::default(),
+            })
+        };
+        let spin = Animation::Spin {
+            axis: [0.0, 1.0, 0.0],
+            pivot: [8.0; 3],
+            degrees_per_tick: 1.0,
+            phase: 0.0,
+        };
+        let parts = [
+            cube(),
+            cube().with_animation(spin),
+            // Hangs from the spinning one.
+            cube().with_parent(1),
+            Part::item("minecraft:stone"),
+            cube().with_parent(0),
+        ];
+        assert_eq!(mergeable(&parts), [0, 4]);
+    }
+
+    #[test]
+    fn a_merged_quad_takes_its_parts_place_and_its_normal_stays_upright() {
+        let at = local(torch_mod_api::Transform {
+            pivot: [0.0; 3],
+            translate: [16.0, 0.0, 0.0],
+            rotate: [45.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 3.0],
+        });
+        let q = placed_quads(&[quad([0.0, 1.0])], at).next().unwrap();
+        assert_eq!(q.pos[0], [1.0, 0.0, 0.0]);
+        // +Z turned 45 degrees about X, whatever the stretch.
+        let n = Vec3::from(q.normal);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((n - Vec3::new(0.0, -half, half)).length() < 1e-5, "{n}");
     }
 
     #[test]

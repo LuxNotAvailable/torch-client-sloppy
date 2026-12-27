@@ -48,6 +48,8 @@ pub struct Placed {
     /// oldest first; the last is `rig`'s. The renderer blends the two
     /// either side of the time it shows, which trails the newest.
     pub frames: Arc<[Frame]>,
+    /// Its type doesn't tick: the parts stay where they're drawn.
+    pub still: bool,
 }
 
 /// A rig's parts' poses at a game time.
@@ -335,23 +337,31 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
     }
     store.day_time = day_time;
     let mut changed = false;
-    // What the plugin may see: the blocks and block entities within `NEAR`.
+    // What the plugin may see: the blocks and block entities within `NEAR`,
+    // and those its NBT names (`Registration::sees`).
     let near = |entries: &HashMap<[i32; 3], Entry>, pos: [i32; 3]| -> super::runtime::Near {
         let r = super::runtime::NEAR;
         let mut out = super::runtime::Near::default();
+        let mut see = |at: [i32; 3]| {
+            let block = azalea_core::position::BlockPos::new(at[0], at[1], at[2]);
+            if let Some(state) = world.get_block_state(block) {
+                out.blocks.insert(at, state.id());
+            }
+            if let Some(e) = entries.get(&at) {
+                out.entities.insert(at, (e.kind.clone(), e.nbt.clone()));
+            }
+        };
         for dx in -r..=r {
             for dy in -r..=r {
                 for dz in -r..=r {
-                    let at = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                    let block = azalea_core::position::BlockPos::new(at[0], at[1], at[2]);
-                    if let Some(state) = world.get_block_state(block) {
-                        out.blocks.insert(at, state.id());
-                    }
-                    if let Some(e) = entries.get(&at) {
-                        out.entities.insert(at, (e.kind.clone(), e.nbt.clone()));
-                    }
+                    see([pos[0] + dx, pos[1] + dy, pos[2] + dz]);
                 }
             }
+        }
+        if let Some(e) = entries.get(&pos) {
+            super::seen_from(&e.kind, pos, &e.nbt)
+                .into_iter()
+                .for_each(see);
         }
         out
     };
@@ -485,6 +495,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
                         rev: store.next_rev,
                         frame: 0,
                         frames,
+                        still: !super::ticks(&entry.kind),
                     },
                 );
             }
@@ -682,6 +693,7 @@ mod tests {
             frames: [(10, [0.0, 16.0]), (11, [2.0, 18.0]), (12, [4.0, 20.0])]
                 .map(|(t, xs)| (t, xs.map(|x| pose(&item("stone", x))).into()))
                 .into(),
+            still: false,
         };
         // An iron ingot joins at the front; the stones moved on.
         let new = rig(vec![

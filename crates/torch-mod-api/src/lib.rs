@@ -66,6 +66,11 @@ pub struct Registration {
     /// tick ([`Plugin::tick`]): Java's `tick()` running client-side.
     #[serde(default)]
     pub ticking: Vec<String>,
+    /// Of `block_entities`, the NBT keys that hold a block's position
+    /// relative to the block entity (a signal's `TargetTrack`): however far
+    /// it is, [`host::block`] and [`host::block_entity`] answer for it too.
+    #[serde(default)]
+    pub sees: BTreeMap<String, Vec<String>>,
     /// Block entity types that move entities standing on or in them
     /// ([`Plugin::entity_motion`]): a belt, a conveyor.
     #[serde(default)]

@@ -108,6 +108,8 @@ struct Plugins {
     fluids: HashMap<String, usize>,
     /// Block entity types their plugin simulates every client tick.
     ticking: std::collections::HashSet<String>,
+    /// Block entity type to the NBT keys naming blocks its plugin sees.
+    sees: HashMap<String, Vec<String>>,
     /// Block entity type to the plugin that moves entities on it.
     movers: HashMap<String, usize>,
     /// Key binding name to the plugin that bound it, in load order.
@@ -177,6 +179,9 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                     .filter(|k| owns(k))
                     .cloned()
                     .collect();
+                let sees = registration.sees.iter().filter(|(k, _)| owns(k));
+                let sees: Vec<_> = sees.map(|(k, v)| (k.clone(), v.clone())).collect();
+                out.sees.extend(sees);
                 out.replaces_block_model.extend(replaces);
                 out.ticking.extend(ticking);
                 out.sprites.extend(registration.sprites.iter().cloned());
@@ -616,6 +621,23 @@ pub fn block_tint(state: u16, block: &str, props: &[(&str, &str)]) -> Option<tor
 /// Whether a plugin simulates `kind` block entities every client tick.
 pub fn ticks(kind: &str) -> bool {
     PLUGINS.read().ticking.contains(kind)
+}
+
+/// The blocks `kind`'s NBT names that its plugin also sees
+/// ([`torch_mod_api::Registration::sees`]).
+pub fn seen_from(kind: &str, pos: [i32; 3], nbt: &serde_json::Value) -> Vec<[i32; 3]> {
+    use torch_mod_api::mc::nbt::NbtUtils;
+    let plugins = PLUGINS.read();
+    let keys = plugins.sees.get(kind).into_iter().flatten();
+    keys.filter_map(|key| {
+        let at = NbtUtils::read_block_pos(nbt, key)?;
+        Some([
+            pos[0].checked_add(at.x)?,
+            pos[1].checked_add(at.y)?,
+            pos[2].checked_add(at.z)?,
+        ])
+    })
+    .collect()
 }
 
 /// Whether a plugin moves entities standing on `kind` block entities.
