@@ -1378,11 +1378,7 @@ fn light_hand(
     assets: &HandAssets,
     materials: &mut Assets<crate::draw::SimpleMaterial>,
 ) {
-    let cell = crate::lighting::lightmap::entity_light(&lightmap.current, eye, false);
-
-    let lit = cell.color;
-
-    let want = Color::linear_rgb(lit[0], lit[1], lit[2]);
+    let want = eye_light(lightmap, eye);
     for handle in [
         &assets.base,
         &assets.overlay,
@@ -1392,12 +1388,25 @@ fn light_hand(
         &assets.map_picture[1],
         &assets.decorations,
     ] {
-        if materials.get(handle).map(|m| m.base_color) == Some(want) {
-            continue;
-        }
-        if let Some(material) = materials.get_mut(handle) {
-            material.base_color = want;
-        }
+        light_material(materials, handle, want);
+    }
+}
+
+fn eye_light(lightmap: &crate::app::systems::LightmapState, eye: [f32; 3]) -> Color {
+    let lit = crate::lighting::lightmap::entity_light(&lightmap.current, eye, false).color;
+    Color::linear_rgb(lit[0], lit[1], lit[2])
+}
+
+/// Written only on a change: a touched material is uploaded again.
+fn light_material(
+    materials: &mut Assets<crate::draw::SimpleMaterial>,
+    handle: &Handle<crate::draw::SimpleMaterial>,
+    want: Color,
+) {
+    if materials.get(handle).is_some_and(|m| m.base_color != want)
+        && let Some(material) = materials.get_mut(handle)
+    {
+        material.base_color = want;
     }
 }
 
@@ -1632,6 +1641,12 @@ fn sync_hands(
         let (pose_transform, item_transform) = chain.transforms();
         write(&mut nodes, state.nodes.pose, pose_transform, true);
         write(&mut nodes, state.nodes.item, item_transform, true);
+    }
+
+    // After the swap above, so a new item isn't a frame unlit.
+    let want = eye_light(&lightmap, eye);
+    for (_, material) in &item_nodes {
+        light_material(&mut materials, &material.0, want);
     }
 }
 
@@ -2261,6 +2276,22 @@ mod tests {
         let (off, _) = player_arm(&frame(Hand::Off, "", 0.0)).transforms();
         assert!((off.translation.x + arm.translation.x).abs() < 1e-5);
         assert!((off.translation.y - arm.translation.y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hand_material_dims_and_is_only_touched_on_a_change() {
+        let mut app = App::new();
+        app.add_plugins(bevy::asset::AssetPlugin::default())
+            .init_asset::<crate::draw::SimpleMaterial>();
+        let world = app.world_mut();
+        let mut materials = world.resource_mut::<Assets<crate::draw::SimpleMaterial>>();
+        let item = materials.add(crate::draw::SimpleMaterial::default());
+        let dark = Color::linear_rgb(0.1, 0.1, 0.2);
+        light_material(&mut materials, &item, dark);
+        assert_eq!(materials.get(&item).unwrap().base_color, dark);
+        // An empty hand's node holds no material yet.
+        light_material(&mut materials, &Handle::default(), dark);
+        assert_eq!(materials.len(), 1);
     }
 
     #[test]
