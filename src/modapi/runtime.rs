@@ -3,6 +3,9 @@
 //! Every call runs on a step budget (fuel); one that runs out or traps is
 //! abandoned.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use wasmi::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
@@ -24,9 +27,15 @@ const MAX_PAYLOAD: usize = 32767;
 /// Log lines one call may write; the rest are dropped.
 const LOG_LINES: u32 = 64;
 
-/// The blocks a call may ask about (`block_at`): a copy of the world
-/// around the block entity, by position, as state ids.
-pub(super) type Near = std::collections::HashMap<[i32; 3], u16>;
+/// What a call may ask about: a copy of the world around the block entity,
+/// by position.
+#[derive(Default)]
+pub(super) struct Near {
+    /// `block_at`: state ids.
+    pub(super) blocks: HashMap<[i32; 3], u16>,
+    /// `block_entity_at`: type ids and NBT.
+    pub(super) entities: HashMap<[i32; 3], (String, Arc<serde_json::Value>)>,
+}
 
 /// How far from its block entity a plugin can see (`block_at`).
 pub(super) const NEAR: i32 = 2;
@@ -125,7 +134,7 @@ impl Runtime {
             &engine,
             HostState {
                 name: name.to_owned(),
-                near: Near::new(),
+                near: Near::default(),
                 channels: Vec::new(),
                 outbox: Vec::new(),
                 logged: 0,
@@ -169,7 +178,7 @@ impl Runtime {
                  out: i32,
                  cap: i32|
                  -> i32 {
-                    let answer = caller.data().near.get(&[x, y, z]).and_then(|&id| {
+                    let answer = caller.data().near.blocks.get(&[x, y, z]).and_then(|&id| {
                         let state = azalea::block::BlockState::try_from(u32::from(id))
                             .ok()
                             .or_else(|| {
@@ -185,6 +194,24 @@ impl Runtime {
                     });
                     let Some(answer) = answer else { return 0 };
                     write_answer(&mut caller, answer.as_bytes(), out, cap)
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        linker
+            .func_wrap(
+                "torch",
+                "block_entity_at",
+                |mut caller: Caller<'_, HostState>,
+                 x: i32,
+                 y: i32,
+                 z: i32,
+                 out: i32,
+                 cap: i32|
+                 -> i32 {
+                    let answer = (caller.data().near.entities.get(&[x, y, z]))
+                        .map(|(kind, nbt)| serde_json::json!({"type": kind, "nbt": **nbt}));
+                    let Some(answer) = answer else { return 0 };
+                    write_answer(&mut caller, answer.to_string().as_bytes(), out, cap)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -460,7 +487,7 @@ impl Runtime {
         let (ptr, len) = self.put(view)?;
         self.store.data_mut().near = near;
         let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
-        self.store.data_mut().near.clear();
+        self.store.data_mut().near = Near::default();
         let free = self.free;
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
         let bytes = self.take_result(packed?)?;
@@ -525,7 +552,7 @@ impl Runtime {
         let (ptr, len) = self.put(view)?;
         self.store.data_mut().near = near;
         let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
-        self.store.data_mut().near.clear();
+        self.store.data_mut().near = Near::default();
         let free = self.free;
         // The input buffer is the plugin's to free whether or not it worked.
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));

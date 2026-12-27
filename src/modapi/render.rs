@@ -919,6 +919,11 @@ fn place(pos: [i32; 3], frame: Affine3A, t: torch_mod_api::Transform) -> Transfo
     Transform::from_matrix(Mat4::from(corner * frame * local(t)))
 }
 
+/// A `0xRRGGBB` colour as the linear factors vertex colours take.
+fn linear_rgb(rgb: u32) -> [f32; 3] {
+    [16, 8, 0].map(|s| crate::util::mth::srgb_to_linear(((rgb >> s) & 0xFF) as f32 / 255.0))
+}
+
 /// The mesh for a part's geometry (at a scroll step), built once per
 /// distinct one.
 fn part_mesh(
@@ -935,6 +940,9 @@ fn part_mesh(
     for (from, to) in &part.retexture {
         key.push_str(&format!("|{from}={to}"));
     }
+    if let Some(rgb) = part.tint {
+        key.push_str(&format!("|#{rgb:06x}"));
+    }
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
@@ -944,7 +952,11 @@ fn part_mesh(
             Some((s, step)) => (scrolled(&quads, s, step).unwrap_or(quads), tint),
             None => (quads, tint),
         })
-        .and_then(|(quads, tint)| crate::entities::blockmodel::mesh_of(&quads, tint))
+        .and_then(|(quads, mut tint)| {
+            let [r, g, b] = part.tint.map_or([1.0; 3], linear_rgb);
+            tint = [tint[0] * r, tint[1] * g, tint[2] * b, tint[3]];
+            crate::entities::blockmodel::mesh_of(&quads, tint)
+        })
         .map(|mesh| meshes.add(mesh));
     cache.insert(key, built.clone());
     built
@@ -1233,9 +1245,8 @@ fn geometry_quads(geometry: &Geometry) -> Option<(Vec<BakedQuad>, [f32; 4])> {
                     });
                 }
             }
-            let argb = *tint;
-            let channel = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
-            Some((quads, [channel(16), channel(8), channel(0), channel(24)]))
+            let [r, g, b] = linear_rgb(*tint);
+            Some((quads, [r, g, b, (*tint >> 24) as f32 / 255.0]))
         }
         // Drawn from the item's own mesh or the font, not block quads.
         Geometry::Item { .. } | Geometry::Text { .. } | Geometry::Joint => None,

@@ -281,6 +281,9 @@ Planned for later versions: HUD elements, item renderers.
 - `nbt_time`: the game time its `nbt` arrived. A view is made again with
   the same NBT when a neighbour changes, so time-based state in the NBT
   (an angle, an item's position) is as of `nbt_time`, not `time`.
+- `day_time`: the time of day clock in ticks (Java's `getDayTime()`), which
+  runs on past 24000. It moving doesn't ask for the rig again: a clock
+  registers in `ticking`.
 
 ### What a plugin answers: `Rig`
 
@@ -348,6 +351,9 @@ Retexture (optional, `retexture`: `{from: to}` sprite ids): quads drawn
 from sprite `from` draw the same texels of `to` (Java's `Material` swaps:
 a water wheel's wood).
 
+Tint (optional, `tint`: `0xRRGGBB`): the whole part multiplied by a colour
+(Java's `SuperByteBuffer.color`), for models, blocks and cuboids.
+
 Ticks are the client's game time with the partial tick, so motion is
 smooth between server updates.
 
@@ -408,6 +414,7 @@ Views read like Java's objects: `view.block_pos()`,
 | `log(ptr, len)` | writes a UTF-8 line to the client log, tagged with the mod |
 | `send(channel_ptr, channel_len, data_ptr, data_len)` | queues a packet to the server on `channel` (the mod's namespace or one of its `channels`; others are refused and logged), sent next tick |
 | `block_at(x, y, z, out_ptr, out_cap) -> len` | the block at a position as JSON (`{"block": ..., "props": {...}}`), for connection logic; writes nothing and returns the needed length if `out_cap` is too small. It sees the blocks within 2 of the block entity (a copy made before the call); farther ones return 0 |
+| `block_entity_at(x, y, z, out_ptr, out_cap) -> len` | the modded block entity at a position as JSON (`{"type": ..., "nbt": {...}}`), within the same 2 blocks. Sized as `block_at` |
 | `player(out_ptr, out_cap) -> len` | the local player as JSON (`PlayerView`: `pos`, `yaw`, `pitch`, `selected`, `main_hand`, `off_hand`, `sneaking`, and `hit`, Java's `hitResult`: `{"kind": "block", "pos", "face", "at"}` or `{"kind": "entity", "id", "at"}`), as this game tick began; 0 out of a world. Sized as `block_at` |
 
 ### ABI

@@ -765,7 +765,7 @@ mod tests {
         let view = serde_json::json!({"type": "example:spinner", "pos": [0, 64, 0],
             "block": "example:wheel", "props": {"axis": "z"}, "nbt": {"Speed": 60.0}});
         let rig = runtime
-            .block_entity(view.to_string().as_bytes(), runtime::Near::new())
+            .block_entity(view.to_string().as_bytes(), runtime::Near::default())
             .unwrap();
         assert_eq!(rig.parts.len(), 1);
         assert_eq!(
@@ -790,7 +790,7 @@ mod tests {
         }
         // A broken view doesn't trap: the plugin answers an empty rig.
         let rig = runtime
-            .block_entity(b"{not json", runtime::Near::new())
+            .block_entity(b"{not json", runtime::Near::default())
             .unwrap();
         assert!(rig.parts.is_empty());
     }
@@ -837,14 +837,14 @@ mod tests {
         let at = |rig: &torch_mod_api::Rig| rig.parts[0].transform.translate[0];
         // Data arrives (Java's `read`), then two ticks move the crate on.
         let read = runtime
-            .block_entity(input.as_bytes(), runtime::Near::new())
+            .block_entity(input.as_bytes(), runtime::Near::default())
             .unwrap();
         assert_eq!(at(&read), 4.0);
         let one = runtime
-            .tick(input.as_bytes(), runtime::Near::new())
+            .tick(input.as_bytes(), runtime::Near::default())
             .unwrap();
         let two = runtime
-            .tick(input.as_bytes(), runtime::Near::new())
+            .tick(input.as_bytes(), runtime::Near::default())
             .unwrap();
         assert_eq!((at(&one), at(&two)), (6.0, 8.0));
         // Same parts, moved: the host blends instead of drawing afresh.

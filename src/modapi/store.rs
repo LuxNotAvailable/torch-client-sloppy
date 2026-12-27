@@ -14,7 +14,7 @@ use serde_json::Value;
 /// A modded block entity as the server sent it.
 struct Entry {
     kind: String,
-    nbt: Value,
+    nbt: Arc<Value>,
     /// The game time its NBT arrived (the first tick after it did).
     nbt_time: Option<i64>,
     /// The block state it had when its rig was last made; a change re-asks.
@@ -184,6 +184,7 @@ pub(super) fn same_parts(a: &torch_mod_api::Rig, b: &torch_mod_api::Rig) -> bool
             look(&x.geometry) == look(&y.geometry)
                 && x.animation == y.animation
                 && x.scroll == y.scroll
+                && x.tint == y.tint
         })
 }
 
@@ -198,6 +199,8 @@ struct Store {
     logged: HashMap<String, u32>,
     /// The game time ticking types were last ticked at.
     ticked: Option<u64>,
+    /// The time of day clock at the last `tick`.
+    day_time: i64,
 }
 
 static STORE: std::sync::LazyLock<Mutex<Store>> = std::sync::LazyLock::new(Default::default);
@@ -222,7 +225,7 @@ pub fn on_block_entity(pos: [i32; 3], kind: String, nbt: &[u8]) {
             pos,
             Entry {
                 kind,
-                nbt,
+                nbt: Arc::new(nbt),
                 nbt_time: None,
                 state: None,
                 around: None,
@@ -301,25 +304,29 @@ pub fn reset() {
 
 /// Asks plugins for the rigs of block entities that changed, ticks the
 /// client-simulated ones near `player`, then publishes. `world` answers
-/// which block stands where.
-pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]>) {
+/// which block stands where; `day_time` is the time of day clock.
+pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: Option<[f64; 3]>) {
     let mut store = STORE.lock();
     let store = &mut *store;
     if store.entries.is_empty() && store.rigs.is_empty() {
         return;
     }
+    store.day_time = day_time;
     let mut changed = false;
-    // What the plugin may see: the blocks within `NEAR` of it.
-    let near = |pos: [i32; 3]| -> super::runtime::Near {
+    // What the plugin may see: the blocks and block entities within `NEAR`.
+    let near = |entries: &HashMap<[i32; 3], Entry>, pos: [i32; 3]| -> super::runtime::Near {
         let r = super::runtime::NEAR;
-        let mut out = super::runtime::Near::new();
+        let mut out = super::runtime::Near::default();
         for dx in -r..=r {
             for dy in -r..=r {
                 for dz in -r..=r {
                     let at = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
                     let block = azalea_core::position::BlockPos::new(at[0], at[1], at[2]);
                     if let Some(state) = world.get_block_state(block) {
-                        out.insert(at, state.id());
+                        out.blocks.insert(at, state.id());
+                    }
+                    if let Some(e) = entries.get(&at) {
+                        out.entities.insert(at, (e.kind.clone(), e.nbt.clone()));
                     }
                 }
             }
@@ -382,15 +389,16 @@ pub fn tick(world: &azalea_world::World, game_time: u64, player: Option<[f64; 3]
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            nbt: entry.nbt.clone(),
+            nbt: (*entry.nbt).clone(),
             time: game_time as i64,
             nbt_time,
+            day_time,
         };
         let answer = if ticking {
-            super::tick_block_entity(&view, near(*pos))
+            super::tick_block_entity(&view, near(&store.entries, *pos))
         } else {
             trace(&view);
-            super::block_entity(&view, near(*pos))
+            super::block_entity(&view, near(&store.entries, *pos))
         };
         let rig = match answer {
             Some(Some(rig)) => Some(rig),
@@ -492,9 +500,10 @@ fn view_at(
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
-        nbt: entry.nbt.clone(),
+        nbt: (*entry.nbt).clone(),
         time,
         nbt_time: entry.nbt_time.unwrap_or(time),
+        day_time: store.day_time,
     })
 }
 
@@ -598,6 +607,9 @@ mod tests {
         };
         let (a, b) = (at(0.0), at(2.0));
         assert!(same_parts(&a, &b), "only its pose moved");
+        let mut c = at(2.0);
+        c.parts[0].tint = Some(0xFF0000);
+        assert!(!same_parts(&b, &c), "a new colour is a new mesh");
         assert_eq!(transforms(&b)[0].flat.unwrap().translate, [2.0, -1.5, 0.0]);
     }
 

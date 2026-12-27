@@ -376,7 +376,7 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
     };
 
     if let Some(world) = &world {
-        let (game_time, players, own) = {
+        let (game_time, day_time, players, own) = {
             let s = shared.lock().unwrap();
             let own = s.session.player_pos.map(f64::from);
             let others = s
@@ -386,6 +386,7 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
                 .map(|p| p.anim.position(1.0).map(f64::from));
             (
                 s.session.world.game_time,
+                s.session.world.day_clock.ticks.floor() as i64,
                 std::iter::once(own).chain(others).collect::<Vec<_>>(),
                 own,
             )
@@ -393,7 +394,7 @@ fn read_tick_snapshot(bot: &Client, shared: &Arc<SharedMutex>) -> Option<TickSna
         let snapshot = {
             let world = world.read();
             crate::entities::cull::run(&world);
-            crate::modapi::store::tick(&world, game_time, Some(own));
+            crate::modapi::store::tick(&world, game_time, day_time, Some(own));
             blockentities::feed::publish(&world, game_time, &players)
         };
         if let Some(snapshot) = snapshot {

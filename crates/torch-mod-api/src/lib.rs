@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub use serde_json::Value;
 
 /// The API version this SDK builds plugins for.
-pub const API_VERSION: i32 = 3;
+pub const API_VERSION: i32 = 4;
 
 /// What a plugin handles, returned once from `init`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -320,6 +320,10 @@ pub struct BlockEntityView {
     /// angle, an item's position) is as of this tick, not `time`.
     #[serde(default)]
     pub nbt_time: i64,
+    /// The time of day clock (Java's `level.getDayTime()`), in ticks: it
+    /// runs on past 24000, and stops when the server stops it.
+    #[serde(default)]
+    pub day_time: i64,
 }
 
 impl BlockEntityView {
@@ -364,6 +368,10 @@ pub struct Part {
     /// Declare a `to` no model names in [`Registration::sprites`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retexture: BTreeMap<String, String>,
+    /// A colour the whole part is multiplied by, `0xRRGGBB`
+    /// (`SuperByteBuffer.color`). Models, blocks and cuboids only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<u32>,
     /// An earlier part (its index in the rig) this one hangs from: placed
     /// in that part's frame, after its animation and transform, so it
     /// follows the parent's motion with its own on top (a jointed arm).
@@ -408,6 +416,7 @@ impl Part {
             animation: Animation::None,
             scroll: None,
             retexture: BTreeMap::new(),
+            tint: None,
             parent: None,
             name: None,
         }
@@ -435,6 +444,7 @@ impl Part {
             animation: Animation::None,
             scroll: None,
             retexture: BTreeMap::new(),
+            tint: None,
             parent: None,
             name: None,
         }
@@ -467,6 +477,12 @@ impl Part {
 
     pub fn with_scroll(mut self, scroll: Scroll) -> Part {
         self.scroll = Some(scroll);
+        self
+    }
+
+    /// Multiplies the part by a colour ([`Part::tint`]).
+    pub fn with_tint(mut self, rgb: u32) -> Part {
+        self.tint = Some(rgb & 0xFF_FFFF);
         self
     }
 
@@ -1199,6 +1215,17 @@ pub struct BlockAt {
     pub props: BTreeMap<String, String>,
 }
 
+/// A modded block entity in the world, as `block_entity_at` reports it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockEntityAt {
+    /// Its type id (`create:powered_shaft`).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Its data as the server sent it ([`BlockEntityView::nbt`]).
+    #[serde(default)]
+    pub nbt: Value,
+}
+
 pub mod buf;
 pub mod catnip;
 pub mod mc;
@@ -1227,13 +1254,14 @@ pub mod prelude {
 
 /// Calls into the client.
 pub mod host {
-    use super::BlockAt;
+    use super::{BlockAt, BlockEntityAt};
 
     #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "torch")]
     unsafe extern "C" {
         fn log(ptr: *const u8, len: usize);
         fn block_at(x: i32, y: i32, z: i32, out: *mut u8, cap: usize) -> usize;
+        fn block_entity_at(x: i32, y: i32, z: i32, out: *mut u8, cap: usize) -> usize;
         fn send(channel: *const u8, channel_len: usize, data: *const u8, data_len: usize);
         #[link_name = "player"]
         fn player_import(out: *mut u8, cap: usize) -> usize;
@@ -1318,6 +1346,32 @@ pub mod host {
             if len > buf.len() {
                 buf.resize(len, 0);
                 len = unsafe { block_at(x, y, z, buf.as_mut_ptr(), buf.len()) };
+            }
+            if len == 0 || len > buf.len() {
+                return None;
+            }
+            serde_json::from_slice(&buf[..len]).ok()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (x, y, z);
+            None
+        }
+    }
+
+    /// The modded block entity at a world position, seen as far as
+    /// [`block`] is. `None` where there's none, or off the wasm host. Its
+    /// data changing doesn't ask for this rig again: a type that follows
+    /// a neighbour's data every tick registers in `ticking`.
+    pub fn block_entity(x: i32, y: i32, z: i32) -> Option<BlockEntityAt> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut buf = vec![0u8; 1024];
+            // SAFETY: the host writes at most `cap` bytes into `buf`.
+            let mut len = unsafe { block_entity_at(x, y, z, buf.as_mut_ptr(), buf.len()) };
+            if len > buf.len() {
+                buf.resize(len, 0);
+                len = unsafe { block_entity_at(x, y, z, buf.as_mut_ptr(), buf.len()) };
             }
             if len == 0 || len > buf.len() {
                 return None;

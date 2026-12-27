@@ -620,8 +620,8 @@ impl TransformStack for PoseStack {
 
 /// Catnip's `SuperByteBuffer`: a model with its own transforms, drawn into
 /// a renderer's pose with [`render_into`](SuperByteBuffer::render_into).
-/// Light, overlay and colour calls are accepted and dropped: the client
-/// lights rigs itself.
+/// Light and overlay calls are accepted and dropped: the client lights
+/// rigs itself.
 #[derive(Clone, Debug)]
 pub struct SuperByteBuffer {
     geometry: Geometry,
@@ -629,6 +629,7 @@ pub struct SuperByteBuffer {
     base: Pose,
     pose: Pose,
     scroll: Option<Scroll>,
+    tint: Option<u32>,
 }
 
 impl TransformStack for SuperByteBuffer {
@@ -644,6 +645,7 @@ impl SuperByteBuffer {
             base: Pose::default(),
             pose: Pose::default(),
             scroll: None,
+            tint: None,
         }
     }
 
@@ -660,7 +662,9 @@ impl SuperByteBuffer {
         self
     }
 
-    pub fn color(&mut self, _argb: i32) -> &mut Self {
+    /// `color(int)`: the part's [`tint`](Part::tint); alpha is dropped.
+    pub fn color(&mut self, argb: i32) -> &mut Self {
+        self.tint = Some(argb as u32 & 0xFF_FFFF);
         self
     }
 
@@ -675,12 +679,13 @@ impl SuperByteBuffer {
     }
 
     /// `renderInto(ms, buffer)`: the part, placed by `ms`'s pose. Then the
-    /// buffer's own transforms and scroll reset, as Java's `reset()` does,
+    /// buffer's own transforms, scroll and colour reset, as Java's `reset()` does,
     /// so a buffer drawn again (once per face) starts from its model.
     pub fn render_into(&mut self, ms: &PoseStack) -> Part {
         let part = self.part_at(ms.last());
         self.pose = Pose::default();
         self.scroll = None;
+        self.tint = None;
         part
     }
 
@@ -697,6 +702,7 @@ impl SuperByteBuffer {
             animation: crate::Animation::None,
             scroll: self.scroll.clone(),
             retexture: Default::default(),
+            tint: self.tint,
             parent: None,
             name: None,
         }
