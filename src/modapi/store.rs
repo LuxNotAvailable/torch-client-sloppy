@@ -17,6 +17,8 @@ struct Entry {
     nbt: Arc<Value>,
     /// The game time its NBT arrived (the first tick after it did).
     nbt_time: Option<i64>,
+    /// The `nbt_time` of the data this replaced.
+    last_nbt_time: Option<i64>,
     /// The block state it had when its rig was last made; a change re-asks.
     state: Option<u16>,
     /// Its six face neighbours' states then (`FACES` order); a change
@@ -219,6 +221,10 @@ pub fn rigs() -> Arc<HashMap<[i32; 3], Placed>> {
 pub fn on_block_entity(pos: [i32; 3], kind: String, nbt: &[u8]) {
     let nbt = read_network_nbt(nbt).unwrap_or(Value::Null);
     let mut store = STORE.lock();
+    let last_nbt_time = store
+        .entries
+        .get(&pos)
+        .and_then(|e| e.nbt_time.or(e.last_nbt_time));
     let new = store
         .entries
         .insert(
@@ -227,6 +233,7 @@ pub fn on_block_entity(pos: [i32; 3], kind: String, nbt: &[u8]) {
                 kind,
                 nbt: Arc::new(nbt),
                 nbt_time: None,
+                last_nbt_time,
                 state: None,
                 around: None,
                 dirty: true,
@@ -244,6 +251,12 @@ pub fn on_block_entity(pos: [i32; 3], kind: String, nbt: &[u8]) {
             }
         }
     }
+}
+
+/// The `nbt_time` of data first seen at `now`. Plugins tell new data by its
+/// time, so a second update within one tick gets the next.
+fn arrival(now: i64, last: Option<i64>) -> i64 {
+    if last == Some(now) { now + 1 } else { now }
 }
 
 /// Asks again for the rigs of the block entities at `positions` (a mod
@@ -362,7 +375,9 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
             entry.around = Some(around);
             entry.dirty = true;
         }
-        let nbt_time = *entry.nbt_time.get_or_insert(game_time as i64);
+        let nbt_time = *entry
+            .nbt_time
+            .get_or_insert(arrival(game_time as i64, entry.last_nbt_time));
         if entry.dirty {
             entry.dirty = false;
             todo.push((*pos, state, nbt_time, false));
@@ -586,6 +601,13 @@ pub(crate) fn read_network_nbt(bytes: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_updates_in_a_tick_arrive_at_different_times() {
+        assert_eq!(arrival(100, None), 100);
+        assert_eq!(arrival(100, Some(99)), 100);
+        assert_eq!(arrival(100, Some(100)), 101);
+    }
 
     #[test]
     fn log_text_is_cut_at_a_char_boundary() {
