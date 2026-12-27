@@ -357,6 +357,11 @@ Tint (optional, `tint`: `0xRRGGBB`): the whole part multiplied by a colour
 Ticks are the client's game time with the partial tick, so motion is
 smooth between server updates.
 
+Glow and layer (optional; models, blocks and cuboids): `glowing: true` draws
+the part at full light, `layer` is `cutout` (the default), `translucent` or
+`additive` (added to what's behind it). A client older than these draws the
+part cut out and lit; the API version didn't change for them.
+
 Scroll (optional, `scroll`): a texture moving across the part, Java's
 `SpriteShiftEntry` with `shiftUVScrolling` (a belt's surface). Quads drawn
 with sprite `from` draw from sprite `to` instead, at the same texel offset,

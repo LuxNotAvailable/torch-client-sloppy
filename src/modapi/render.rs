@@ -202,7 +202,8 @@ fn transform_at(frames: &[super::store::Frame], i: usize, x: f64) -> Option<supe
 struct Live {
     rigs: HashMap<[i32; 3], LiveRig>,
     meshes: HashMap<String, Option<Handle<Mesh>>>,
-    materials: HashMap<(u8, u8), Handle<EntityMaterial>>,
+    /// Model parts' materials, by light levels, layer and glow.
+    materials: HashMap<((u8, u8), torch_mod_api::Layer, bool), Handle<EntityMaterial>>,
     /// Item parts' materials, by light levels and the item's texture.
     item_materials: HashMap<(u8, u8, AssetId<Image>), Handle<EntityMaterial>>,
     atlas: Option<Handle<Image>>,
@@ -333,6 +334,13 @@ fn sync_rigs(
         if live_rig.frame != placed.frame {
             live_rig.frame = placed.frame;
             live_rig.frames = placed.frames.clone();
+            for part in &mut live_rig.parts {
+                if let (Some((source, _)), Some(new)) =
+                    (&mut part.scroll, rig.parts.get(part.index))
+                {
+                    source.scroll.clone_from(&new.scroll);
+                }
+            }
         }
         // Until the shown time passes the newest frame (one more tick, to
         // land on it).
@@ -577,6 +585,16 @@ fn pose_parts(
     }
 }
 
+/// A part layer's shading, alpha mode and cutoff.
+fn layer_modes(layer: torch_mod_api::Layer) -> (LightMode, crate::draw::Alpha, f32) {
+    use crate::draw::Alpha;
+    match layer {
+        torch_mod_api::Layer::Cutout => (LightMode::Cardinal, Alpha::Mask(0.1), 0.1),
+        torch_mod_api::Layer::Translucent => (LightMode::Cardinal, Alpha::Blend, 0.1),
+        torch_mod_api::Layer::Additive => (LightMode::Flat, Alpha::Add, 0.0),
+    }
+}
+
 /// The assets parts are built from.
 struct Assets3<'a> {
     /// The font, for text parts.
@@ -615,20 +633,6 @@ fn spawn_parts(
         overlay_white: false,
         glint: false,
     };
-    let material = live
-        .materials
-        .entry(levels)
-        .or_insert_with(|| {
-            a.materials.add(EntityMaterial::new(
-                Some(atlas.clone()),
-                LightMode::Cardinal,
-                crate::draw::Alpha::Mask(0.1),
-                0.1,
-                lit,
-                0,
-            ))
-        })
-        .clone();
     let mut parts = Vec::with_capacity(rig_parts.len());
     let skeleton = joints(rig_parts);
     for (index, part) in rig_parts.iter().enumerate() {
@@ -718,7 +722,24 @@ fn spawn_parts(
                 let Some(mesh) = part_mesh(&mut live.meshes, a.meshes, part, step) else {
                     continue;
                 };
-                (mesh, material.clone(), part.transform, Transform::IDENTITY)
+                let levels = if part.glowing { (15, 15) } else { levels };
+                let material = live
+                    .materials
+                    .entry((levels, part.layer, part.glowing))
+                    .or_insert_with(|| {
+                        let (mode, alpha, cutoff) = layer_modes(part.layer);
+                        let light = if part.glowing { bright } else { cell };
+                        a.materials.add(EntityMaterial::new(
+                            Some(atlas.clone()),
+                            mode,
+                            alpha,
+                            cutoff,
+                            Lit { light, ..lit },
+                            0,
+                        ))
+                    })
+                    .clone();
+                (mesh, material, part.transform, Transform::IDENTITY)
             }
         };
         let entity = commands

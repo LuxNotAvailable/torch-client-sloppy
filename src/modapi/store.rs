@@ -185,9 +185,18 @@ pub(super) fn same_parts(a: &torch_mod_api::Rig, b: &torch_mod_api::Rig) -> bool
         && a.parts.iter().zip(&b.parts).all(|(x, y)| {
             look(&x.geometry) == look(&y.geometry)
                 && x.animation == y.animation
-                && x.scroll == y.scroll
+                && x.scroll.as_ref().map(strip) == y.scroll.as_ref().map(strip)
+                && x.retexture == y.retexture
+                && x.parent == y.parent
                 && x.tint == y.tint
+                && (x.glowing, x.layer) == (y.glowing, y.layer)
         })
+}
+
+/// A scroll without its phase: a texture moved along (a pulley's coil) is
+/// still the same part.
+fn strip(s: &torch_mod_api::Scroll) -> (&str, &str, f32, f32) {
+    (&s.from, &s.to, s.per_tick, s.span)
 }
 
 #[derive(Default)]
@@ -632,6 +641,29 @@ mod tests {
         let mut c = at(2.0);
         c.parts[0].tint = Some(0xFF0000);
         assert!(!same_parts(&b, &c), "a new colour is a new mesh");
+        let scrolled = |phase: f32| torch_mod_api::Rig {
+            parts: vec![
+                torch_mod_api::Part::model("m:x").with_scroll(torch_mod_api::Scroll {
+                    from: "m:a".into(),
+                    to: "m:b".into(),
+                    per_tick: 0.0,
+                    phase,
+                    span: 0.5,
+                }),
+            ],
+        };
+        assert!(
+            same_parts(&scrolled(0.1), &scrolled(0.2)),
+            "a texture moved on keeps its part"
+        );
+        let glowing = torch_mod_api::Rig {
+            parts: scrolled(0.1)
+                .parts
+                .into_iter()
+                .map(|p| p.with_glow())
+                .collect(),
+        };
+        assert!(!same_parts(&scrolled(0.1), &glowing));
         assert_eq!(transforms(&b)[0].flat.unwrap().translate, [2.0, -1.5, 0.0]);
     }
 

@@ -620,8 +620,8 @@ impl TransformStack for PoseStack {
 
 /// Catnip's `SuperByteBuffer`: a model with its own transforms, drawn into
 /// a renderer's pose with [`render_into`](SuperByteBuffer::render_into).
-/// Light and overlay calls are accepted and dropped: the client lights
-/// rigs itself.
+/// `light` only tells full bright from the world's light, which the client
+/// works out itself; overlay calls are accepted and dropped.
 #[derive(Clone, Debug)]
 pub struct SuperByteBuffer {
     geometry: Geometry,
@@ -630,6 +630,7 @@ pub struct SuperByteBuffer {
     pose: Pose,
     scroll: Option<Scroll>,
     tint: Option<u32>,
+    glowing: bool,
 }
 
 impl TransformStack for SuperByteBuffer {
@@ -646,6 +647,7 @@ impl SuperByteBuffer {
             pose: Pose::default(),
             scroll: None,
             tint: None,
+            glowing: false,
         }
     }
 
@@ -654,7 +656,9 @@ impl SuperByteBuffer {
         self.rotate_by(radians, axis)
     }
 
-    pub fn light(&mut self, _light: i32) -> &mut Self {
+    /// `light(packed)`: `LightTexture.FULL_BRIGHT` makes the part glow.
+    pub fn light(&mut self, light: i32) -> &mut Self {
+        self.glowing = light == 15_728_880;
         self
     }
 
@@ -686,6 +690,7 @@ impl SuperByteBuffer {
         self.pose = Pose::default();
         self.scroll = None;
         self.tint = None;
+        self.glowing = false;
         part
     }
 
@@ -705,6 +710,8 @@ impl SuperByteBuffer {
             tint: self.tint,
             parent: None,
             name: None,
+            glowing: self.glowing,
+            layer: Default::default(),
         }
     }
 }

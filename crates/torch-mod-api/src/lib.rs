@@ -380,6 +380,34 @@ pub struct Part {
     /// A name for [`EntityPose`] to pose it by (`head`, `left_leg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Drawn at full light (`light(LightTexture.FULL_BRIGHT)`). Models,
+    /// blocks and cuboids only; text has its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub glowing: bool,
+    /// How it draws over what's behind it. Models, blocks and cuboids only.
+    #[serde(default, skip_serializing_if = "Layer::is_cutout")]
+    pub layer: Layer,
+}
+
+/// A part's render type. Clients that don't know a part's layer or glow
+/// draw it cut out and lit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    /// `solid`, `cutout`, `cutoutMipped`: texels are there or not.
+    #[default]
+    Cutout,
+    /// `translucent`: blended by the texture's alpha.
+    Translucent,
+    /// Create's `RenderTypes.additive()`: added to what's behind, with no
+    /// shading by direction.
+    Additive,
+}
+
+impl Layer {
+    fn is_cutout(&self) -> bool {
+        *self == Layer::Cutout
+    }
 }
 
 /// Java's `SpriteShiftEntry` with `shiftUVScrolling`: the part's quads drawn
@@ -419,6 +447,8 @@ impl Part {
             tint: None,
             parent: None,
             name: None,
+            glowing: false,
+            layer: Layer::Cutout,
         }
     }
 
@@ -447,6 +477,8 @@ impl Part {
             tint: None,
             parent: None,
             name: None,
+            glowing: false,
+            layer: Layer::Cutout,
         }
     }
 
@@ -483,6 +515,18 @@ impl Part {
     /// Multiplies the part by a colour ([`Part::tint`]).
     pub fn with_tint(mut self, rgb: u32) -> Part {
         self.tint = Some(rgb & 0xFF_FFFF);
+        self
+    }
+
+    /// Draws the part at full light ([`Part::glowing`]).
+    pub fn with_glow(mut self) -> Part {
+        self.glowing = true;
+        self
+    }
+
+    /// Draws the part in `layer` ([`Part::layer`]).
+    pub fn with_layer(mut self, layer: Layer) -> Part {
+        self.layer = layer;
         self
     }
 
