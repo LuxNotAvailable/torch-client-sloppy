@@ -73,6 +73,8 @@ The registration also lists:
   model the plugin draws instead (a spinning shaft). The client leaves
   those blocks' static models out of the terrain. A type not listed keeps
   its block model, and the plugin's parts draw over it (a tank's fluid).
+  States the mod renders as `ENTITYBLOCK_ANIMATED` (a sliding door while it
+  moves) never draw their block model once a plugin draws their type.
 - `sprites`: textures the plugin's cuboids use that no block model does
   (a fluid's still sprite), so the client puts them in its atlas.
 - `tinted_blocks`: blocks whose tinted model faces (`tintindex`) the

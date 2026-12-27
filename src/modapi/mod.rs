@@ -137,6 +137,11 @@ pub fn replaces_block_model(block_entity: &str) -> bool {
     PLUGINS.read().replaces_block_model.contains(block_entity)
 }
 
+/// Whether a plugin draws `block_entity`.
+pub fn draws_block_entity(block_entity: &str) -> bool {
+    PLUGINS.read().block_entities.contains_key(block_entity)
+}
+
 /// Sprites plugins declared, for the block atlas.
 pub fn declared_sprites() -> Vec<String> {
     PLUGINS.read().sprites.clone()

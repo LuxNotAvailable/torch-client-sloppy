@@ -344,7 +344,11 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
             ..empty(state)
         });
     }
-    let drawn_by_plugin = block_entity.is_some_and(crate::modapi::replaces_block_model);
+    // `ENTITYBLOCK_ANIMATED` states (a moving sliding door) are their plugin's.
+    let drawn_by_plugin = block_entity.is_some_and(|kind| {
+        crate::modapi::replaces_block_model(kind)
+            || (render == Render::Animated && crate::modapi::draws_block_entity(kind))
+    });
     if render == Render::Invisible || drawn_by_plugin {
         return Some(empty(state));
     }
