@@ -76,8 +76,10 @@ The registration also lists:
   States the mod renders as `ENTITYBLOCK_ANIMATED` (a sliding door while it
   moves) never draw their block model once a plugin draws their type.
 - `sees`: by type, NBT keys holding a block's position relative to the
-  block entity (`{"mymod:signal": ["TargetTrack"]}`). `block_at` and
-  `block_entity_at` answer for that block too, however far it is.
+  block entity (`{"mymod:signal": ["TargetTrack"]}`), or a list of
+  compounds with `x`, `y` and `z` (a connector's wires; the first 64).
+  `block_at` and `block_entity_at` answer for those blocks too, however
+  far they are.
 - `sprites`: textures the plugin's cuboids use that no block model does
   (a fluid's still sprite), so the client puts them in its atlas.
 - `tinted_blocks`: blocks whose tinted model faces (`tintindex`) the

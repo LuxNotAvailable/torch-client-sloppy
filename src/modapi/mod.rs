@@ -630,19 +630,35 @@ pub fn ticks(kind: &str) -> bool {
 /// The blocks `kind`'s NBT names that its plugin also sees
 /// ([`torch_mod_api::Registration::sees`]).
 pub fn seen_from(kind: &str, pos: [i32; 3], nbt: &serde_json::Value) -> Vec<[i32; 3]> {
-    use torch_mod_api::mc::nbt::NbtUtils;
     let plugins = PLUGINS.read();
     let keys = plugins.sees.get(kind).into_iter().flatten();
-    keys.filter_map(|key| {
-        let at = NbtUtils::read_block_pos(nbt, key)?;
-        Some([
-            pos[0].checked_add(at.x)?,
-            pos[1].checked_add(at.y)?,
-            pos[2].checked_add(at.z)?,
-        ])
-    })
-    .collect()
+    keys.flat_map(|key| positions(nbt, key))
+        .filter_map(|at| {
+            Some([
+                pos[0].checked_add(at.x)?,
+                pos[1].checked_add(at.y)?,
+                pos[2].checked_add(at.z)?,
+            ])
+        })
+        .collect()
 }
+
+/// The positions under `key`: one int array, or a list of compounds with
+/// `x`, `y` and `z`. At most [`SEEN_MAX`]: the server writes the list.
+fn positions(nbt: &serde_json::Value, key: &str) -> Vec<torch_mod_api::mc::vec::BlockPos> {
+    use torch_mod_api::mc::{nbt::*, vec::BlockPos};
+    let list = nbt.get_list(key);
+    if !list.first().is_some_and(serde_json::Value::is_object) {
+        return NbtUtils::read_block_pos(nbt, key).into_iter().collect();
+    }
+    list.iter()
+        .take(SEEN_MAX)
+        .map(|c| BlockPos::new(c.get_int("x"), c.get_int("y"), c.get_int("z")))
+        .collect()
+}
+
+/// Blocks a list in a block entity's data can add to what its plugin sees.
+const SEEN_MAX: usize = 64;
 
 /// Whether a plugin moves entities standing on `kind` block entities.
 pub fn moves_entities(kind: &str) -> bool {
@@ -689,6 +705,23 @@ fn block_entity(view: &torch_mod_api::BlockEntityView, near: runtime::Near) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seen_blocks_come_from_an_array_or_a_list() {
+        let nbt = serde_json::json!({
+            "TargetTrack": [1, -2, 3],
+            "nodes": [{"id": 0, "x": 9, "y": 1, "z": 0}, {"id": 2, "x": 0, "y": 0, "z": -20}],
+            "far": vec![serde_json::json!({"x": 1}); 1000],
+        });
+        let at = |key| {
+            let all = positions(&nbt, key).into_iter();
+            all.map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>()
+        };
+        assert_eq!(at("TargetTrack"), [[1, -2, 3]]);
+        assert_eq!(at("nodes"), [[9, 1, 0], [0, 0, -20]]);
+        assert_eq!(at("far").len(), SEEN_MAX);
+        assert!(at("missing").is_empty());
+    }
 
     /// The template port (`ports/example`), built for wasm32.
     const EXAMPLE: &[u8] = include_bytes!("testdata/example.wasm");

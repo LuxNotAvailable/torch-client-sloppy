@@ -67,7 +67,8 @@ pub struct Registration {
     #[serde(default)]
     pub ticking: Vec<String>,
     /// Of `block_entities`, the NBT keys that hold a block's position
-    /// relative to the block entity (a signal's `TargetTrack`): however far
+    /// relative to the block entity (a signal's `TargetTrack`), or a list
+    /// of compounds with `x`, `y` and `z` (a connector's wires): however far
     /// it is, [`host::block`] and [`host::block_entity`] answer for it too.
     #[serde(default)]
     pub sees: BTreeMap<String, Vec<String>>,
