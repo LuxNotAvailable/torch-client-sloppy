@@ -400,7 +400,10 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
         if entry.dirty {
             entry.dirty = false;
             todo.push((*pos, state, nbt_time, false));
-        } else if new_tick
+        }
+        // Data arriving doesn't cost a tick: Java reads the packet, then
+        // ticks. Skipping it stutters what syncs every few ticks (bearings).
+        if new_tick
             && super::ticks(&entry.kind)
             && player.is_some_and(|p| {
                 let d = [0, 1, 2].map(|i| f64::from(pos[i]) + 0.5 - p[i]);
