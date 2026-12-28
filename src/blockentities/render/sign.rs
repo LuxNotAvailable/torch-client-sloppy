@@ -125,7 +125,9 @@ pub fn wood_type(block: &str) -> &str {
 }
 
 pub(crate) fn is_wall(block: &str) -> bool {
-    block.ends_with("_wall_sign") || block.ends_with("_wall_hanging_sign")
+    // A mod may put its material last: `wall_hanging_canvas_sign`.
+    let path = block.rsplit(':').next().unwrap_or(block);
+    path.ends_with("_sign") && (path.starts_with("wall_") || path.contains("_wall_"))
 }
 
 fn sign_angle(st: &BeState) -> f32 {
@@ -291,6 +293,14 @@ mod tests {
             board_setup(&model, &mut parts, st);
             assert_eq!(parts[model.id("stick")].visible, post);
         }
+        for wall in [
+            "oak_wall_sign",
+            "a:canvas_wall_sign",
+            "a:wall_hanging_canvas_sign",
+        ] {
+            assert!(is_wall(wall), "{wall}");
+        }
+        assert!(!is_wall("a:stonewall_sign") && !is_wall("a:hanging_canvas_sign"));
         // The post's foot, 12 pixels down the model, meets the ground.
         let foot = board_transform(&standing).transform_point(Vec3::new(0.0, 0.75, 0.0));
         assert!(foot.abs_diff_eq(Vec3::new(0.5, 0.0, 0.5), 1e-5), "{foot}");

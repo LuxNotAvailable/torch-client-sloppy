@@ -50,6 +50,8 @@ pub struct Placed {
     pub frames: Arc<[Frame]>,
     /// Its type doesn't tick: the parts stay where they're drawn.
     pub still: bool,
+    /// Its block is solid, so dark inside: lit by the block above.
+    pub solid: bool,
 }
 
 /// A rig's parts' poses at a game time.
@@ -230,7 +232,7 @@ impl Store {
 }
 
 /// The modded block entities a screen may ask about: those the player
-/// could have opened it from.
+/// could have opened it from, and the blocks touching them.
 pub(super) fn near_player() -> super::runtime::Near {
     let store = STORE.lock();
     let mut near = super::runtime::Near::default();
@@ -242,6 +244,12 @@ pub(super) fn near_player() -> super::runtime::Near {
         near.entities.insert(pos, (e.kind.clone(), e.nbt.clone()));
         if let Some(state) = e.state {
             near.blocks.insert(pos, state);
+        }
+        for ([dx, dy, dz], &state) in FACES.iter().zip(e.around.iter().flatten()) {
+            if state != u16::MAX {
+                let at = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+                near.blocks.insert(at, state);
+            }
         }
     }
     near
@@ -406,6 +414,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
     };
     let mut gone = Vec::new();
     let mut todo = Vec::new();
+    let mut turned = Vec::new();
     // Ticking types advance once per game tick, however often this runs.
     let new_tick = store.ticked != Some(game_time);
     store.ticked = Some(game_time);
@@ -429,6 +438,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
             entry.state = Some(state.id());
             entry.around = Some(around);
             entry.dirty = true;
+            turned.push(*pos);
         }
         let nbt_time = *entry
             .nbt_time
@@ -448,6 +458,10 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
         {
             todo.push((*pos, state, nbt_time, true));
         }
+    }
+    // An open screen may show a block it reads (the fire under a pot).
+    if turned.iter().any(|pos| store.in_reach(*pos)) {
+        super::screens::refresh();
     }
     for (pos, state, nbt_time, ticking) in todo {
         let pos = &pos;
@@ -485,6 +499,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
             }
         };
         changed = true;
+        let solid = crate::util::block_model::is_solid(state);
         match rig {
             Some(rig) if !rig.parts.is_empty() => {
                 let seen = store.logged.entry(entry.kind.clone()).or_insert(0);
@@ -510,6 +525,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
                 if let Some(old) = store.rigs.get_mut(pos)
                     && same_parts(&old.rig, &rig)
                 {
+                    old.solid = solid;
                     if old.rig.parts != rig.parts {
                         let mut frames: Vec<Frame> = old
                             .frames
@@ -535,6 +551,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
                         frame: 0,
                         frames,
                         still: !super::ticks(&entry.kind),
+                        solid,
                     },
                 );
             }
@@ -742,6 +759,7 @@ mod tests {
                 .map(|(t, xs)| (t, xs.map(|x| pose(&item("stone", x))).into()))
                 .into(),
             still: false,
+            solid: false,
         };
         // An iron ingot joins at the front; the stones moved on.
         let new = rig(vec![

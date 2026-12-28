@@ -278,8 +278,8 @@ fn sync_rigs(
         if !in_reach(pos) {
             continue;
         }
-        let levels =
-            crate::lighting::lightmap::resolved_levels(light_map.at(pos[0], pos[1], pos[2]));
+        let y = pos[1] + i32::from(placed.solid);
+        let levels = crate::lighting::lightmap::resolved_levels(light_map.at(pos[0], y, pos[2]));
         let relight = live.rigs.get(pos).is_some_and(|r| r.levels != levels);
         if !live.rigs.contains_key(pos) || relight {
             if let Some(old) = live.rigs.remove(pos) {

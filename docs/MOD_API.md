@@ -172,10 +172,11 @@ slots the server sent, `window` the GUI's size in GUI pixels (Java's
 the inventory (`null` until it has; a menu may have slots after them, as
 Sophisticated's upgrades, so lay out from it, not `slots - 36`). It
 is asked again when any of those (items included) change, when a block entity
-near the player syncs, or when a payload's `Redraw` says `screen` (state the
+near the player or one touching it changes, or when a payload's `Redraw` says `screen` (state the
 server sent). In `screen` and `screen_input`, `host::block_entity` answers for
 the modded block entities within 12 blocks of the player (Java's
-`menu.contentHolder`) and `host::player` for the held item. It answers a
+`menu.contentHolder`), `host::block` for them and the blocks touching them
+(the fire under a pot) and `host::player` for the held item. It answers a
 `Screen`, an `AbstractContainerScreen` in GUI pixels from its top left:
 
 - `width`, `height`: `imageWidth`, `imageHeight`; the client centres it.

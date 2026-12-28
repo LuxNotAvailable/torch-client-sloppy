@@ -479,7 +479,8 @@ pub(crate) fn kind_for_block(id: &str) -> Option<BlockEntityKind> {
         "decorated_pot" => BlockEntityKind::DecoratedPot,
         "suspicious_sand" | "suspicious_gravel" => BlockEntityKind::BrushableBlock,
         _ if id.ends_with("copper_chest") => BlockEntityKind::Chest,
-        _ if id.ends_with("_hanging_sign") => BlockEntityKind::HangingSign,
+        // A mod may put its material last: `white_hanging_canvas_sign`.
+        _ if id.ends_with("_sign") && id.contains("hanging") => BlockEntityKind::HangingSign,
         _ if id.ends_with("_sign") => BlockEntityKind::Sign,
         _ if id.ends_with("_banner") => BlockEntityKind::Banner,
         _ if id.ends_with("shulker_box") => BlockEntityKind::ShulkerBox,
