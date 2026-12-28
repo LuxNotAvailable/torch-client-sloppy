@@ -214,6 +214,37 @@ struct Store {
     ticked: Option<u64>,
     /// The time of day clock at the last `tick`.
     day_time: i64,
+    /// Where the player stood at the last `tick`.
+    player: Option<[f64; 3]>,
+}
+
+/// How far a menu's block can be from the player (vanilla closes it past
+/// 8 or so).
+const MENU_REACH: f64 = 12.0;
+
+impl Store {
+    fn in_reach(&self, pos: [i32; 3]) -> bool {
+        self.player
+            .is_some_and(|p| (0..3).all(|i| (f64::from(pos[i]) + 0.5 - p[i]).abs() <= MENU_REACH))
+    }
+}
+
+/// The modded block entities a screen may ask about: those the player
+/// could have opened it from.
+pub(super) fn near_player() -> super::runtime::Near {
+    let store = STORE.lock();
+    let mut near = super::runtime::Near::default();
+    for (&pos, e) in store
+        .entries
+        .iter()
+        .filter(|(pos, _)| store.in_reach(**pos))
+    {
+        near.entities.insert(pos, (e.kind.clone(), e.nbt.clone()));
+        if let Some(state) = e.state {
+            near.blocks.insert(pos, state);
+        }
+    }
+    near
 }
 
 static STORE: std::sync::LazyLock<Mutex<Store>> = std::sync::LazyLock::new(Default::default);
@@ -251,6 +282,10 @@ pub fn on_block_entity(pos: [i32; 3], kind: String, nbt: &[u8]) {
             },
         )
         .is_none();
+    // An open screen may show what it holds.
+    if store.in_reach(pos) {
+        super::screens::refresh();
+    }
     // A neighbour's connection logic may care what block entity is here.
     if new {
         for [dx, dy, dz] in FACES {
@@ -336,6 +371,7 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
         return;
     }
     store.day_time = day_time;
+    store.player = player;
     let mut changed = false;
     // What the plugin may see: the blocks and block entities within `NEAR`,
     // and those its NBT names (`Registration::sees`).
@@ -630,6 +666,15 @@ mod tests {
         assert_eq!(arrival(100, None), 100);
         assert_eq!(arrival(100, Some(99)), 100);
         assert_eq!(arrival(100, Some(100)), 101);
+    }
+
+    #[test]
+    fn a_screen_sees_what_the_player_can_reach() {
+        let mut store = Store::default();
+        assert!(!store.in_reach([0, 64, 0]));
+        store.player = Some([0.5, 64.0, 0.5]);
+        assert!(store.in_reach([8, 66, -8]));
+        assert!(!store.in_reach([20, 64, 0]));
     }
 
     #[test]

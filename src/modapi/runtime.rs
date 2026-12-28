@@ -363,10 +363,13 @@ impl Runtime {
     pub(super) fn screen_input(
         &mut self,
         event: &[u8],
+        near: Near,
     ) -> Result<torch_mod_api::ScreenAnswer, String> {
         let func = self.screen_input.ok_or("it has no torch_screen_input")?;
         let (ptr, len) = self.put(event)?;
+        self.store.data_mut().near = near;
         let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
+        self.store.data_mut().near = Near::default();
         let free = self.free;
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
         let bytes = self.take_result(packed?)?;
@@ -470,10 +473,17 @@ impl Runtime {
     }
 
     /// A menu's screen, from its view as JSON; `None` for the client's own.
-    pub(super) fn screen(&mut self, view: &[u8]) -> Result<Option<torch_mod_api::Screen>, String> {
+    /// `near` answers `block_entity_at`.
+    pub(super) fn screen(
+        &mut self,
+        view: &[u8],
+        near: Near,
+    ) -> Result<Option<torch_mod_api::Screen>, String> {
         let func = self.screen.ok_or("it has no torch_screen")?;
         let (ptr, len) = self.put(view)?;
+        self.store.data_mut().near = near;
         let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
+        self.store.data_mut().near = Near::default();
         let free = self.free;
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
         let bytes = self.take_result(packed?)?;

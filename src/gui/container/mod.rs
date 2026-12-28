@@ -58,7 +58,9 @@ impl Default for ContainerUi {
 }
 
 impl ContainerUi {
+    /// The container screen opens or closes.
     pub fn reset(&mut self) {
+        crate::modapi::screens::closed();
         *self = Self::default();
     }
 }

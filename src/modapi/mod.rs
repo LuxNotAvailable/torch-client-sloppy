@@ -309,6 +309,8 @@ fn lift_mod_values(
 
 /// Input on a plugin's screen: what the plugin does about it.
 fn screen_input(event: &torch_mod_api::ScreenEvent) -> torch_mod_api::ScreenAnswer {
+    // Before `PLUGINS`: `store::tick` locks in that order.
+    let near = store::near_player();
     let plugins = PLUGINS.read();
     let Some(&index) = plugins.screens.get(&event.screen.menu) else {
         return Default::default();
@@ -320,7 +322,7 @@ fn screen_input(event: &torch_mod_api::ScreenEvent) -> torch_mod_api::ScreenAnsw
         .run(
             index,
             || format!("{:?} on {}", event.input, event.screen.menu),
-            |r| r.screen_input(&input),
+            |r| r.screen_input(&input, near),
         )
         .unwrap_or_default()
 }
@@ -491,6 +493,8 @@ fn entity(view: &torch_mod_api::EntityView) -> Drawn {
 /// A modded menu's screen, from the plugin that registered its menu type;
 /// `None` when none did or it left it to the client.
 fn screen(view: &torch_mod_api::ScreenView) -> Option<torch_mod_api::Screen> {
+    // Before `PLUGINS`: `store::tick` locks in that order.
+    let near = store::near_player();
     let plugins = PLUGINS.read();
     let index = *plugins.screens.get(&view.menu)?;
     let input = serde_json::to_vec(view).ok()?;
@@ -498,7 +502,7 @@ fn screen(view: &torch_mod_api::ScreenView) -> Option<torch_mod_api::Screen> {
         .run(
             index,
             || format!("screen of {}", view.menu),
-            |r| r.screen(&input),
+            |r| r.screen(&input, near),
         )
         .flatten()
 }
@@ -733,7 +737,7 @@ mod tests {
             ..Default::default()
         };
         let screen = runtime
-            .screen(&serde_json::to_vec(&view).unwrap())
+            .screen(&serde_json::to_vec(&view).unwrap(), Default::default())
             .unwrap()
             .unwrap();
         let button = &screen.buttons[0];
@@ -748,7 +752,7 @@ mod tests {
                 input,
             };
             runtime
-                .screen_input(&serde_json::to_vec(&event).unwrap())
+                .screen_input(&serde_json::to_vec(&event).unwrap(), Default::default())
                 .unwrap()
         };
         // The toggle: a new label and the output ringed.
@@ -927,7 +931,7 @@ mod tests {
             })],
         };
         let input = serde_json::to_vec(&view).unwrap();
-        let screen = runtime.screen(&input).unwrap().unwrap();
+        let screen = runtime.screen(&input, Default::default()).unwrap().unwrap();
         assert_eq!((screen.width, screen.height), (176, 166));
         assert_eq!(screen.slots, [Some([56, 35]), Some([116, 35])]);
         // The arrow, half full.

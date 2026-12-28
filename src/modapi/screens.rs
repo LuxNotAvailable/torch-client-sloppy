@@ -81,8 +81,8 @@ pub(crate) fn take_open_data(window: i32) -> Option<Vec<u8>> {
 /// The plugin's screen for the open modded menu (`kind`, the server's
 /// menu type id), or `None` for the client's plain grid. Asks the plugin
 /// again when the menu's data, its slot count, its items, the GUI's size or
-/// where the player's slots start (`player`, once found) change, or the
-/// plugin asked to be ([`refresh`]).
+/// where the player's slots start (`player`, once found) change, a block
+/// entity near the player syncs, or the plugin asked to be ([`refresh`]).
 pub(crate) fn current(
     window: i32,
     kind: u32,
@@ -119,11 +119,43 @@ pub(crate) fn current(
     let view = open.view()?;
     // The plugin may call back into the host; not under this lock.
     drop(guard);
-    let screen = super::screen(&view).map(Arc::new);
+    let screen = super::screen(&view).map(|s| Arc::new(translated(s)));
     let mut guard = OPEN.lock();
     let open = guard.as_mut().filter(|o| o.window == window)?;
     open.screen = screen;
     open.screen.clone()
+}
+
+/// `screen` with its language keys in the player's language (Java's
+/// `Component.translatable`).
+fn translated(mut screen: torch_mod_api::Screen) -> torch_mod_api::Screen {
+    let translate = |s: &mut String| {
+        // Formatting codes may stand before a key.
+        let mut key = s.as_str();
+        while let Some(rest) = key.strip_prefix('\u{a7}') {
+            let mut chars = rest.chars();
+            chars.next();
+            key = chars.as_str();
+        }
+        if crate::gui::tooltip::has_translation(key) {
+            let codes = s.len() - key.len();
+            *s = format!(
+                "{}{}",
+                &s[..codes],
+                crate::gui::tooltip::translate(key, &[])
+            );
+        }
+    };
+    screen.texts.iter_mut().for_each(|t| translate(&mut t.text));
+    for b in &mut screen.buttons {
+        translate(&mut b.label);
+        b.tooltip.iter_mut().for_each(translate);
+    }
+    screen
+        .text_fields
+        .iter_mut()
+        .for_each(|f| translate(&mut f.hint));
+    screen
 }
 
 /// The open screen asked for again on its next draw.
@@ -161,9 +193,31 @@ pub(crate) fn input(window: i32, input: torch_mod_api::ScreenInput) -> torch_mod
     if let Some(screen) = answer.screen.take()
         && let Some(open) = OPEN.lock().as_mut().filter(|o| o.window == window)
     {
-        open.screen = Some(Arc::new(screen));
+        open.screen = Some(Arc::new(translated(screen)));
     }
     answer
+}
+
+/// The container screen went away, whoever closed it: its plugin hears once.
+pub(crate) fn closed() {
+    let view = {
+        let mut guard = OPEN.lock();
+        let Some(open) = guard.as_mut().filter(|o| o.screen.is_some()) else {
+            return;
+        };
+        let view = open.view();
+        // Drawn again after all, it is asked for again.
+        open.screen = None;
+        open.asked = None;
+        view
+    };
+    // The plugin may call back into the host; not under this lock.
+    if let Some(screen) = view {
+        super::screen_input(&torch_mod_api::ScreenEvent {
+            screen,
+            input: torch_mod_api::ScreenInput::Closed,
+        });
+    }
 }
 
 /// The open screen's window and where its player slots start, when its
@@ -206,6 +260,29 @@ mod tests {
         assert_eq!(take_open_data(91), Some(vec![3]));
         assert_eq!(take_open_data(91), None);
         assert_eq!(take_open_data(92), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_closed_screen_is_gone_once() {
+        open_for_test(93, torch_mod_api::Screen::default());
+        assert!(is_open(93));
+        closed();
+        assert!(!is_open(93));
+        closed();
+    }
+
+    #[test]
+    fn a_screen_s_language_keys_are_translated() {
+        let text = |t: &str| torch_mod_api::ScreenText {
+            text: t.to_owned(),
+            ..Default::default()
+        };
+        let screen = translated(torch_mod_api::Screen {
+            texts: vec![text("\u{a7}cgui.done"), text("not.a.key")],
+            ..Default::default()
+        });
+        assert_eq!(screen.texts[0].text, "\u{a7}cDone");
+        assert_eq!(screen.texts[1].text, "not.a.key");
     }
 
     #[test]

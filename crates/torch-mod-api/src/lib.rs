@@ -1069,6 +1069,9 @@ pub enum ScreenInput {
         #[serde(default)]
         ctrl: bool,
     },
+    /// The screen closed, whoever closed it (Java's `removed`). Its answer
+    /// is ignored; packets it sends go out.
+    Closed,
 }
 
 /// What a plugin does with screen input.
@@ -1136,7 +1139,8 @@ fn texture_size() -> i32 {
     256
 }
 
-/// A line of text on a screen (`GuiGraphics.drawString`).
+/// A line of text on a screen (`GuiGraphics.drawString`). `text` may be a
+/// language key, as may tooltips, hints and labels: the client translates it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScreenText {
     pub text: String,
@@ -1147,6 +1151,9 @@ pub struct ScreenText {
     pub color: u32,
     #[serde(default)]
     pub shadow: bool,
+    /// `x` is its middle, not its left (`x - font.width(text) / 2`).
+    #[serde(default)]
+    pub center: bool,
 }
 
 fn label_grey() -> u32 {
@@ -1319,6 +1326,8 @@ pub mod host {
     #[cfg(not(target_arch = "wasm32"))]
     thread_local! {
         static PLAYER: std::cell::RefCell<Option<super::PlayerView>> = const { std::cell::RefCell::new(None) };
+        static BLOCK_ENTITIES: std::cell::RefCell<Vec<([i32; 3], BlockEntityAt)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// The local player as this tick began: where it is, what it holds,
@@ -1409,7 +1418,7 @@ pub mod host {
     }
 
     /// The modded block entity at a world position, seen as far as
-    /// [`block`] is. `None` where there's none, or off the wasm host. Its
+    /// [`block`] is. On a screen, those the player could reach. `None` where there's none, or off the wasm host. Its
     /// data changing doesn't ask for this rig again: a type that follows
     /// a neighbour's data every tick registers in `ticking`.
     pub fn block_entity(x: i32, y: i32, z: i32) -> Option<BlockEntityAt> {
@@ -1428,10 +1437,18 @@ pub mod host {
             serde_json::from_slice(&buf[..len]).ok()
         }
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (x, y, z);
-            None
-        }
+        BLOCK_ENTITIES.with(|b| {
+            let b = b.borrow();
+            b.iter()
+                .find(|(pos, _)| *pos == [x, y, z])
+                .map(|(_, e)| e.clone())
+        })
+    }
+
+    /// Off the wasm host (tests): every [`block_entity`] there is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_block_entities(all: Vec<([i32; 3], BlockEntityAt)>) {
+        BLOCK_ENTITIES.with(|b| *b.borrow_mut() = all);
     }
 }
 

@@ -171,8 +171,11 @@ slots the server sent, `window` the GUI's size in GUI pixels (Java's
 `player_start` where the client found the player's 36 slots by matching
 the inventory (`null` until it has; a menu may have slots after them, as
 Sophisticated's upgrades, so lay out from it, not `slots - 36`). It
-is asked again when any of those (items included) change, or when a payload's `Redraw`
-says `screen` (state the server sent). It answers a
+is asked again when any of those (items included) change, when a block entity
+near the player syncs, or when a payload's `Redraw` says `screen` (state the
+server sent). In `screen` and `screen_input`, `host::block_entity` answers for
+the modded block entities within 12 blocks of the player (Java's
+`menu.contentHolder`) and `host::player` for the held item. It answers a
 `Screen`, an `AbstractContainerScreen` in GUI pixels from its top left:
 
 - `width`, `height`: `imageWidth`, `imageHeight`; the client centres it.
@@ -214,13 +217,17 @@ says `screen` (state the server sent). It answers a
   nothing and is a `slot_click` input.
 - `title_at`, `inventory_label_at` (default `[8, 6]` and
   `[8, height - 94]`), `hide_title`, `hide_inventory_label`, and `texts`
-  (`renderLabels`'s other strings: `text`, `x`, `y`, `color`, `shadow`).
+  (`renderLabels`'s other strings: `text`, `x`, `y`, `color`, `shadow`,
+  `center` for `x` as the middle). Texts, tooltips, labels and hints that are
+  language keys (after any `§` codes) are translated.
 
 `screen_input` gets a `ScreenEvent` (`screen`, the `ScreenView`, and
 `input`: `{"kind": "button", "id", "right", "shift", "ctrl"}`, `{"kind": "text",
 "id", "text"}`, `{"kind": "submit", ...}`, `{"kind": "scroll", "id",
-"value"}`, `{"kind": "slot_click", "slot", "right", "shift", "ctrl"}` or
-`{"kind": "key", "key": "key.keyboard.escape", "shift", "ctrl"}`). Keys come while no text field has focus, before the client
+"value"}`, `{"kind": "slot_click", "slot", "right", "shift", "ctrl"}`,
+`{"kind": "key", "key": "key.keyboard.escape", "shift", "ctrl"}` or
+`{"kind": "closed"}`, Java's `removed`: sent once, whoever closed the screen;
+send the packets `removed` sends and forget the screen's state there). Keys come while no text field has focus, before the client
 acts on them: Java's `keyPressed`. Answer `consumed` to keep the client
 from acting (Escape won't close), `close` to close the screen.
 

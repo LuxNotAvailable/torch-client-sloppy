@@ -239,9 +239,14 @@ fn draw_screen(
         );
     }
     for t in &screen.texts {
+        let half = if t.center {
+            (p.atlas.font.width_str(&t.text) / 2.0).floor()
+        } else {
+            0.0
+        };
         p.text_plain(
             &t.text,
-            left + t.x as f32,
+            left + t.x as f32 - half,
             top + t.y as f32,
             t.color,
             t.shadow,
