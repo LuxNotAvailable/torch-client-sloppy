@@ -12,6 +12,8 @@ __pycache__/
 
 # Mod dumper NeoForge server (tools/dump_mods.py install)
 /tools/moddump/server-*/
+/tools/moddump/client-*/
+/tools/moddump/*-installer.jar
 /tools/moddump/Mods/
 /crates/torch-convert/target/
 /tools/moddump/converted/
