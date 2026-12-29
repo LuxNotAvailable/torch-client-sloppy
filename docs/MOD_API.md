@@ -61,6 +61,7 @@ A plugin registers handlers in `init`:
 | `animate_entity` | of those, the types in `animated_entities` | every client tick while one is drawn within 96 blocks, as the tick ends | an `EntityPose`: transforms by part name (`Part::name`), Java's `setupAnim` |
 | `payload` | the mod's packet channels in `channels` (`mymod:sync_state`) | each play-phase packet the server sends on one | a `Redraw`: entity ids and block entity positions whose rigs to ask for again |
 | `block_tint` | block ids in `tinted_blocks` (`mymod:maple_leaves`) | once per block state, then kept | a `Tint`: `none`, `grass`, `foliage`, `dry_foliage`, `water` (the biome's colour, blended by position) or `color` (`0xRRGGBB`) |
+| `block_model` | block entity types in `block_models` (`mymod:copycat`) | once per block state and data, then kept | the block's model as `BlockPart`s, quads cut from other blocks' models (below); an empty list draws nothing |
 | `fluid` | source fluid ids in `fluids` (`mymod:honey`; its flowing form asks as it) | once per fluid, then kept | a `FluidLook` (`still`, `flowing`: block atlas sprites; `tint`: `0xRRGGBB`), or `null` to leave it to the client |
 | `item_tints` | item ids in `tinted_items` (`mymod:custom_egg`) | once per item with no components (baked into its models), and once per distinct stack with components (kept, up to 512 stacks; cleared with the plugins) | the colours of its tint indices (`tintindex`), `0xRRGGBB` each |
 | `screen` | menu type ids in `screens` (`mymod:press`) | when the menu opens, and when its data slots or slot count change | a `Screen`, or `null` for the client's plain grid |
@@ -300,6 +301,23 @@ Planned for later versions: HUD elements, item renderers.
   runs on past 24000. It moving doesn't ask for the rig again: a clock
   registers in `ticking`.
 
+### A block's model cut from another's: `BlockPart`
+
+Java's `BakedModel` over a material (a copycat). The view is the block
+entity's type, block state and data, with no position: equal views share
+one answer. Ask `host::block_quads` for the material's quads, cut and move
+them (`ModelQuad::crop_and_move`), and answer them:
+
+| Type | Fields |
+|---|---|
+| `BlockPart` | `block`, `props` (the block they're cut from: it gives the layer and tint), `quads` |
+| `ModelQuad` | `from` (the index of the source quad, which gives sprite, tint and shading), `pos` (4 corners, in blocks), `uv` (4 texels, 0 to 16), `face`, `cull` (left out when the neighbour on this side covers it) |
+
+The terrain mesher draws the parts in place of the block's own model.
+Not done: a material's random variants (the first is used), textures that
+connect between neighbours, hiding faces between two such blocks, and the
+shader packs' voxel reflections. Pieces that move go in a rig as `quads`.
+
 ### What a plugin answers: `Rig`
 
 ```json
@@ -324,6 +342,7 @@ Geometry:
 | `cuboid` | `from`, `to`, `texture` (a sprite id), `faces` (which of down, up, north, south, west, east), `tint` (ARGB), `uv` (optional rect in sixteenths), `tile` (the sprite a block at a time: the box cut at block edges, each piece showing the texels under it, as a model element would) | simple boxes: a tank's fluid (tiled), a gauge needle |
 | `text` | `lines` (with `§` codes), `color` (ARGB), `shadow`, `glowing` | text as a sign draws it, readable from `+Z`, one font pixel a sixteenth: displays, nixie tubes, labels |
 | `item` | `item` (an item id), `flat` (optional transform) | an item as Java's `ItemDisplayContext.FIXED` draws it: items on belts, depots, displays |
+| `quads` | a `BlockPart` | quads cut from a block's model that move: a copycat shaft, a door. Corners in blocks, unlike the rest |
 | `joint` | | nothing drawn: a frame for other parts to hang from |
 
 An `item` is the item's model with its `fixed` display transform, centred
@@ -436,6 +455,7 @@ Views read like Java's objects: `view.block_pos()`,
 | `block_at(x, y, z, out_ptr, out_cap) -> len` | the block at a position as JSON (`{"block": ..., "props": {...}}`), for connection logic; writes nothing and returns the needed length if `out_cap` is too small. It sees the blocks within 2 of the block entity (a copy made before the call); farther ones return 0 |
 | `block_entity_at(x, y, z, out_ptr, out_cap) -> len` | the modded block entity at a position as JSON (`{"type": ..., "nbt": {...}}`), within the same 2 blocks or named by `sees`. Sized as `block_at` |
 | `player(out_ptr, out_cap) -> len` | the local player as JSON (`PlayerView`: `pos`, `yaw`, `pitch`, `selected`, `main_hand`, `off_hand`, `sneaking`, and `hit`, Java's `hitResult`: `{"kind": "block", "pos", "face", "at"}` or `{"kind": "entity", "id", "at"}`), as this game tick began; 0 out of a world. Sized as `block_at` |
+| `block_quads(state_ptr, state_len, out_ptr, out_cap) -> len` | the quads of a block state's model (`BlockStateView` in, `ModelQuad`s out), all sides; empty for an unknown block. Sized as `block_at` |
 
 ### ABI
 
@@ -452,6 +472,7 @@ Data crosses as UTF-8 JSON in the plugin's memory.
 | `torch_animate_entity` | `(ptr: i32, len: i32) -> i64` | an `EntityView` in, an `EntityPose` out |
 | `torch_payload` | `(ptr: i32, len: i32) -> i64` | the channel's length (u16, big-endian), the channel, then the data in; a `Redraw` out |
 | `torch_block_tint` | `(ptr: i32, len: i32) -> i64` | a `BlockStateView` in, a `Tint` out |
+| `torch_block_model` | `(ptr: i32, len: i32) -> i64` | a `BlockModelView` in, an array of `BlockPart` out |
 | `torch_tick` | `(ptr: i32, len: i32) -> i64` | a `BlockEntityView` in, the `Rig` after one tick out |
 | `torch_entity_motion` | `(ptr: i32, len: i32) -> i64` | an `EntityMotionView` in, a `Motion` out |
 | `torch_fluid` | `(ptr: i32, len: i32) -> i64` | a `FluidView` (`{"fluid": ...}`) in, a `FluidLook` or `null` out |

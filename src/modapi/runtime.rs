@@ -88,6 +88,7 @@ pub(super) struct Runtime {
     free: TypedFunc<(i32, i32), ()>,
     block_entity: Option<TypedFunc<(i32, i32), i64>>,
     block_tint: Option<TypedFunc<(i32, i32), i64>>,
+    block_model: Option<TypedFunc<(i32, i32), i64>>,
     entity: Option<TypedFunc<(i32, i32), i64>>,
     animate_entity: Option<TypedFunc<(i32, i32), i64>>,
     payload: Option<TypedFunc<(i32, i32), i64>>,
@@ -263,6 +264,29 @@ impl Runtime {
                 },
             )
             .map_err(|e| e.to_string())?;
+        linker
+            .func_wrap(
+                "torch",
+                "block_quads",
+                |mut caller: Caller<'_, HostState>,
+                 ptr: i32,
+                 len: i32,
+                 out: i32,
+                 cap: i32|
+                 -> i32 {
+                    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return 0;
+                    };
+                    let state = mem_slice(&memory, &caller, ptr, len)
+                        .and_then(|s| serde_json::from_slice(&s).ok());
+                    let Some(state) = state else { return 0 };
+                    let quads = super::block_models::block_quads(&state);
+                    let answer = serde_json::to_vec(&quads).unwrap_or_default();
+                    write_answer(&mut caller, &answer, out, cap)
+                },
+            )
+            .map_err(|e| e.to_string())?;
         store.set_fuel(FUEL).map_err(|e| e.to_string())?;
         let instance: Instance = linker
             .instantiate_and_start(&mut store, &module)
@@ -302,6 +326,9 @@ impl Runtime {
         let block_tint = instance
             .get_typed_func::<(i32, i32), i64>(&store, "torch_block_tint")
             .ok();
+        let block_model = instance
+            .get_typed_func::<(i32, i32), i64>(&store, "torch_block_model")
+            .ok();
         let entity = instance
             .get_typed_func::<(i32, i32), i64>(&store, "torch_entity")
             .ok();
@@ -339,6 +366,7 @@ impl Runtime {
             free,
             block_entity,
             block_tint,
+            block_model,
             entity,
             animate_entity,
             payload,
@@ -538,6 +566,20 @@ impl Runtime {
         let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
         let bytes = self.take_result(packed?)?;
         serde_json::from_slice(&bytes).map_err(|e| format!("its item tints: {e}"))
+    }
+
+    /// A block's model cut from others', from its view as JSON.
+    pub(super) fn block_model(
+        &mut self,
+        view: &[u8],
+    ) -> Result<Vec<torch_mod_api::BlockPart>, String> {
+        let func = self.block_model.ok_or("it has no torch_block_model")?;
+        let (ptr, len) = self.put(view)?;
+        let packed = self.call_fuelled(|store| func.call(store, (ptr, len)));
+        let free = self.free;
+        let _ = self.call_fuelled(|store| free.call(store, (ptr, len)));
+        let bytes = self.take_result(packed?)?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("its block model: {e}"))
     }
 
     /// A block state's tint, from its view as JSON.

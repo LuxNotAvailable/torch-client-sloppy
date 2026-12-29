@@ -320,10 +320,11 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
                 s.fact.occludes,
             )
         })?;
+    let waterlogged = bool_prop(&props, "waterlogged") || fluid.is_some_and(|f| is_water(f.kind));
     let empty = |state: azalea::block::BlockState| RenderedBlock {
         geom: BlockGeom::Model(Default::default()),
         is_solid: false,
-        waterlogged: false,
+        waterlogged,
         full_cube: false,
         emission: light,
         emissive: false,
@@ -341,12 +342,14 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
     {
         return Some(RenderedBlock {
             geom,
+            waterlogged: false,
             ..empty(state)
         });
     }
     // `ENTITYBLOCK_ANIMATED` states (a moving sliding door) are their plugin's.
     let drawn_by_plugin = block_entity.is_some_and(|kind| {
         crate::modapi::replaces_block_model(kind)
+            || crate::modapi::models_block(kind)
             || (render == Render::Animated && crate::modapi::draws_block_entity(kind))
     });
     if render == Render::Invisible || drawn_by_plugin {
@@ -380,7 +383,7 @@ fn dumped_visual(state: azalea::block::BlockState) -> Option<RenderedBlock> {
         geom: BlockGeom::Model(baked),
         emission: light,
         emissive: false,
-        waterlogged: bool_prop(&props, "waterlogged") || fluid.is_some_and(|f| is_water(f.kind)),
+        waterlogged,
         cull_group: 0,
         tint_kind,
         offset,

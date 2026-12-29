@@ -7,6 +7,7 @@
 //! `crates/torch-mod-api`. A new connection starts every plugin afresh
 //! ([`reset_plugins`]).
 
+pub mod block_models;
 mod render;
 mod runtime;
 pub mod screens;
@@ -108,6 +109,8 @@ struct Plugins {
     fluids: HashMap<String, usize>,
     /// Block entity types their plugin simulates every client tick.
     ticking: std::collections::HashSet<String>,
+    /// Block entity type to the plugin that builds its block's model.
+    block_models: HashMap<String, usize>,
     /// Block entity type to the NBT keys naming blocks its plugin sees.
     sees: HashMap<String, Vec<String>>,
     /// Block entity type to the plugin that moves entities on it.
@@ -137,6 +140,24 @@ impl Plugins {
 /// Whether a plugin draws `block_entity`'s block in place of its model.
 pub fn replaces_block_model(block_entity: &str) -> bool {
     PLUGINS.read().replaces_block_model.contains(block_entity)
+}
+
+/// Whether a plugin builds the model of `block_entity`'s block
+/// ([`block_models`]).
+pub fn models_block(block_entity: &str) -> bool {
+    PLUGINS.read().block_models.contains_key(block_entity)
+}
+
+/// The parts of a block's model, from the plugin that builds it.
+fn block_model(view: &torch_mod_api::BlockModelView) -> Option<Vec<torch_mod_api::BlockPart>> {
+    let plugins = PLUGINS.read();
+    let index = *plugins.block_models.get(&view.kind)?;
+    let input = serde_json::to_vec(view).ok()?;
+    plugins.run(
+        index,
+        || format!("model of {}", view.block),
+        |r| r.block_model(&input),
+    )
 }
 
 /// Whether a plugin draws `block_entity`.
@@ -213,6 +234,9 @@ pub fn load(plugins: Vec<(String, Vec<u8>)>) {
                 }
                 for kind in &registration.moves_entities {
                     out.movers.entry(kind.clone()).or_insert(index);
+                }
+                for kind in &registration.block_models {
+                    out.block_models.entry(kind.clone()).or_insert(index);
                 }
                 for key in &registration.keys {
                     if !out.keys.iter().any(|(k, _)| k.name == key.name) {

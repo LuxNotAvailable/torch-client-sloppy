@@ -483,6 +483,30 @@ pub fn with_state<R>(id: u16, f: impl FnOnce(&ModdedState) -> R) -> Option<R> {
     TABLE.read().as_ref()?.get(to_network(id)).map(f)
 }
 
+/// The state of block `id` (`create:shaft`, `minecraft:stone`) closest to
+/// the properties `prop` gives by name.
+pub fn state_named<'a>(
+    id: &str,
+    prop: impl Fn(&str) -> Option<&'a str>,
+) -> Option<azalea::block::BlockState> {
+    let shared = |have: &[(&str, &str)]| have.iter().filter(|(k, v)| prop(k) == Some(v)).count();
+    if let Some(natives) = vanilla_states().get(id.strip_prefix("minecraft:").unwrap_or(id)) {
+        let (id, _) = natives
+            .iter()
+            .max_by_key(|(id, have)| (shared(have), std::cmp::Reverse(*id)))?;
+        return azalea::block::BlockState::try_from(*id).ok();
+    }
+    let network = {
+        let table = TABLE.read();
+        let states = table.as_ref()?.states.iter();
+        *states
+            .filter(|(_, s)| s.name == id)
+            .max_by_key(|(id, s)| (shared(&s.props), std::cmp::Reverse(**id)))?
+            .0
+    };
+    Some(azalea::block::BlockState::from_network(network))
+}
+
 /// Installs a table built from `text`, for tests elsewhere.
 #[cfg(test)]
 pub(crate) fn install_for_test(table: Option<Table>) {

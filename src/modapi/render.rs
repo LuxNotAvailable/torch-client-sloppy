@@ -1342,6 +1342,10 @@ fn geometry_quads(geometry: &Geometry) -> Option<(Vec<BakedQuad>, [f32; 4])> {
                 .collect();
             (!quads.is_empty()).then_some((quads, white))
         }
+        Geometry::Quads(part) => {
+            let quads = super::block_models::part_quads(part);
+            (!quads.is_empty()).then_some((quads, white))
+        }
         Geometry::Cuboid {
             from,
             to,

@@ -80,6 +80,12 @@ pub struct Registration {
     /// show in the client's Controls, rebindable.
     #[serde(default)]
     pub keys: Vec<KeyBinding>,
+    /// Block entity types whose block's model this plugin builds from other
+    /// blocks' ([`Plugin::block_model`]): Java's `BakedModel` over a
+    /// material (a copycat). Drawn with the terrain, in place of the
+    /// block's own model.
+    #[serde(default)]
+    pub block_models: Vec<String>,
 }
 
 /// A key a mod binds: Java's `KeyMapping`.
@@ -617,6 +623,8 @@ pub enum Geometry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flat: Option<Transform>,
     },
+    /// Quads cut from a block's model (a copycat shaft's, which spins).
+    Quads(BlockPart),
     /// Nothing drawn: a frame for other parts to hang from
     /// ([`Part::parent`]), as a joint of a jointed arm.
     Joint,
@@ -1224,6 +1232,14 @@ pub trait Plugin {
         Tint::None
     }
 
+    /// The model of a block whose block entity is of a type in
+    /// `block_models`, cut from other blocks' ([`host::block_quads`]).
+    /// Asked once per block state and data and kept.
+    fn block_model(&mut self, view: &BlockModelView) -> Vec<BlockPart> {
+        let _ = view;
+        Vec::new()
+    }
+
     /// The colours of an item it registered in `tinted_items`, by tint
     /// index (a model face's `tintindex`), each `0xRRGGBB`. Asked once per
     /// item and kept, so it can't depend on the stack's data; an index past
@@ -1286,6 +1302,9 @@ pub struct BlockEntityAt {
 pub mod buf;
 pub mod catnip;
 pub mod mc;
+mod quads;
+
+pub use quads::{BlockModelView, BlockPart, ModelQuad};
 
 /// Everything a port usually needs: the API types, vanilla's helpers
 /// ([`mc`]) and Catnip's ([`catnip`]).
@@ -1322,13 +1341,53 @@ pub mod host {
         fn send(channel: *const u8, channel_len: usize, data: *const u8, data_len: usize);
         #[link_name = "player"]
         fn player_import(out: *mut u8, cap: usize) -> usize;
+        #[link_name = "block_quads"]
+        fn quads_import(state: *const u8, len: usize, out: *mut u8, cap: usize) -> usize;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     thread_local! {
         static PLAYER: std::cell::RefCell<Option<super::PlayerView>> = const { std::cell::RefCell::new(None) };
+        static QUADS: std::cell::RefCell<Vec<super::ModelQuad>> = const { std::cell::RefCell::new(Vec::new()) };
         static BLOCK_ENTITIES: std::cell::RefCell<Vec<([i32; 3], BlockEntityAt)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The quads of a block state's model (Java's `BakedModel.getQuads`, all
+    /// sides); a model with random variants gives its first. Empty for an
+    /// unknown block.
+    pub fn block_quads(state: &super::BlockStateView) -> Vec<super::ModelQuad> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let state = serde_json::to_vec(state).unwrap_or_default();
+            let mut buf = vec![0u8; 4096];
+            let mut ask = |buf: &mut Vec<u8>| {
+                // SAFETY: the host reads `state` and writes at most `cap`
+                // bytes into `buf`.
+                unsafe { quads_import(state.as_ptr(), state.len(), buf.as_mut_ptr(), buf.len()) }
+            };
+            let mut len = ask(&mut buf);
+            if len > buf.len() {
+                buf.resize(len, 0);
+                len = ask(&mut buf);
+            }
+            if len == 0 || len > buf.len() {
+                return Vec::new();
+            }
+            serde_json::from_slice(&buf[..len]).unwrap_or_default()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = state;
+            QUADS.with(|q| q.borrow().clone())
+        }
+    }
+
+    /// Off the wasm host (tests): what [`block_quads`] answers for every
+    /// block.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_block_quads(quads: Vec<super::ModelQuad>) {
+        QUADS.with(|q| *q.borrow_mut() = quads);
     }
 
     /// The local player as this tick began: where it is, what it holds,
@@ -1627,6 +1686,20 @@ macro_rules! export_plugin {
                 }
             };
             $crate::abi::pack(::serde_json::to_vec(&tint).unwrap_or_default())
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn torch_block_model(ptr: i32, len: i32) -> i64 {
+            // SAFETY: the host wrote the view into a buffer from torch_alloc.
+            let input = unsafe { $crate::abi::input(ptr, len) };
+            let parts = match ::serde_json::from_slice::<$crate::BlockModelView>(input) {
+                Ok(view) => PLUGIN.with(|p| p.borrow_mut().block_model(&view)),
+                Err(e) => {
+                    $crate::host::log_line(&format!("unreadable block model view: {e}"));
+                    Vec::new()
+                }
+            };
+            $crate::abi::pack(::serde_json::to_vec(&parts).unwrap_or_default())
         }
 
         #[unsafe(no_mangle)]

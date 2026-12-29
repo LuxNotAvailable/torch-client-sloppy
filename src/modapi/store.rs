@@ -332,6 +332,7 @@ pub fn on_forget_chunk(chunk_x: i32, chunk_z: i32) {
     let mut store = STORE.lock();
     let inside = |pos: &[i32; 3]| pos[0] >> 4 == chunk_x && pos[2] >> 4 == chunk_z;
     store.entries.retain(|pos, _| !inside(pos));
+    super::block_models::remove(inside);
     let before = store.rigs.len();
     store.rigs.retain(|pos, _| !inside(pos));
     // `tick` publishes only on change, and not at all once nothing's left.
@@ -365,6 +366,7 @@ pub fn kind_at(pos: [i32; 3]) -> Option<String> {
 pub fn reset() {
     *STORE.lock() = Store::default();
     super::ENTITY_DATA.lock().clear();
+    super::block_models::reset();
     super::screens::reset();
     *PUBLISHED.write() = Arc::default();
 }
@@ -463,9 +465,18 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
     if turned.iter().any(|pos| store.in_reach(*pos)) {
         super::screens::refresh();
     }
+    let mut remesh = HashMap::new();
     for (pos, state, nbt_time, ticking) in todo {
         let pos = &pos;
         let entry = &store.entries[pos];
+        if !ticking && super::models_block(&entry.kind) {
+            if super::block_models::place(*pos, state, &entry.kind, &entry.nbt) {
+                remesh.insert(pos.map(|c| c >> 4), *pos);
+            }
+            if !super::draws_block_entity(&entry.kind) {
+                continue;
+            }
+        }
         let info = crate::blocks::info::info(state);
         let view = torch_mod_api::BlockEntityView {
             kind: entry.kind.clone(),
@@ -559,6 +570,13 @@ pub fn tick(world: &azalea_world::World, game_time: u64, day_time: i64, player: 
                 store.rigs.remove(pos);
             }
         }
+    }
+    if !gone.is_empty() {
+        super::block_models::remove(|pos| gone.contains(pos));
+    }
+    // Once a section, however many of its blocks changed.
+    for pos in remesh.into_values() {
+        crate::client::worldsync::remesh_block(pos);
     }
     for pos in gone {
         store.entries.remove(&pos);

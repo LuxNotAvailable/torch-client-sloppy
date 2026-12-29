@@ -551,15 +551,39 @@ pub fn build_section_mesh(
             (*bz - z_base) as f32,
         );
         #[cfg(feature = "shader_support")]
-        if let Some(ids) = &pack_ids {
-            let block = crate::shaderpack::packvertex::PackBlock {
+        let pack_block = |rb: &RenderedBlock| {
+            (pack_ids.as_ref()).map(|ids| crate::shaderpack::packvertex::PackBlock {
                 id: ids.of(rb.state),
                 emission: rb.emission,
                 cell: [wx, wy, wz],
                 tint: [1.0; 3],
                 shades: *cardinal,
                 lighting: ids.lighting(),
-            };
+            })
+        };
+        // A model a plugin cuts from other blocks' (a copycat): each part
+        // drawn as the block it's cut from.
+        if let Some(model) = crate::modapi::block_models::at(rb.state, [*bx, *by, *bz]) {
+            for part in &model.parts {
+                let BlockGeom::Model(baked) = &part.geom else {
+                    continue;
+                };
+                let target = if part.translucent {
+                    &mut water
+                } else {
+                    &mut buf
+                };
+                #[cfg(feature = "shader_support")]
+                {
+                    target.pack_block = pack_block(part);
+                }
+                emit_baked(
+                    wx, wy, wz, part, baked, occ, *bx, *by, *bz, cardinal, target,
+                );
+            }
+        }
+        #[cfg(feature = "shader_support")]
+        if let Some(block) = pack_block(rb) {
             buf.pack_block = Some(block);
             water.pack_block = Some(block);
         }
