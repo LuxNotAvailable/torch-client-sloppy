@@ -10,8 +10,8 @@ use crate::session::{
     MOVE_RIGHT, MOVE_SNEAK, MOVE_SPRINT,
 };
 
-/// The wait before a NeoForge retry joins again.
-const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+/// The wait before a reconnect, for the server to see the last one close.
+const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Resource, Default)]
 pub(crate) struct CameraAngles {
@@ -129,8 +129,12 @@ pub(crate) fn apply_gui_nav(
             #[cfg(feature = "skins")]
             &mut faces,
         );
-        // A NeoForge server named channels to claim: join again with them.
-        if let Some(address) = crate::client::neoforge::take_retry() {
+        // A NeoForge server named channels to claim, or a server its
+        // version: join again with them.
+        let switched = crate::protocol::switch::take_retry();
+        if let Some(address) = crate::client::neoforge::take_retry().or(switched) {
+            shared.0.lock().unwrap().session.status =
+                Some(format!("Connecting to {address}...").into());
             *reconnect = Some((address, crate::platform::time::Instant::now()));
             state.nav = Some(crate::gui::Screen::None);
         } else {
@@ -146,13 +150,17 @@ pub(crate) fn apply_gui_nav(
             state.disconnect_reason = reason;
         }
     }
-    // The last connection must wind down first, or the new one is refused;
-    // and a proxy refuses a login from the same address too soon after the
-    // last (Velocity's `login-ratelimit`, 3 s by default).
+    // The player picked a server: that replaces any reconnect.
+    if state.connect.is_some() {
+        *reconnect = None;
+        crate::protocol::switch::clear();
+    }
+    // The last connection must wind down first, or the new one is refused.
     if reconnect
         .as_ref()
         .is_some_and(|(_, at)| at.elapsed() >= RECONNECT_DELAY)
         && !crate::client::bot::is_started()
+        && crate::client::bot::may_login_again()
     {
         state.connect = reconnect.take().map(|(address, _)| address);
     }

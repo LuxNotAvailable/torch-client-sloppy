@@ -536,7 +536,16 @@ fn load_all() -> Map<String, Json> {
 
 fn load(address: &str) -> Vec<Claim> {
     let all = load_all();
-    let Some(Json::Array(saved)) = all.get(&server_key(address)) else {
+    let key = server_key(address);
+    // A proxy's servers often have a subdomain each: what joining one
+    // directly taught holds when the lobby leads there too.
+    let below = format!(".{key}");
+    let known = all.get(&key).or_else(|| {
+        all.iter()
+            .find(|(k, _)| k.ends_with(&below))
+            .map(|(_, v)| v)
+    });
+    let Some(Json::Array(saved)) = known else {
         return Vec::new();
     };
     saved

@@ -59,6 +59,14 @@ pub(crate) fn handle_chat(bot: &Client, shared: &Arc<SharedMutex>, m: ChatPacket
         acknowledge(bot, shared, p);
     }
 
+    if let ChatPacket::System(p) = &m {
+        let address = shared.lock().unwrap().session.current_address.clone();
+        if address.is_some_and(|a| crate::protocol::switch::switch_refused(&a, &p.content)) {
+            bot.disconnect();
+            return;
+        }
+    }
+
     let world = bot.world().ok();
     let world_guard = world.as_ref().map(|w| w.read());
     let registries = world_guard.as_ref().map(|g| &g.registries);

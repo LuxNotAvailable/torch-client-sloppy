@@ -16,6 +16,7 @@ const REFRESH: &str = "Refresh";
 const BACK: &str = "Back";
 const DONE: &str = "Done";
 const CANCEL: &str = "Cancel";
+const AUTO_VERSION: &str = "Auto";
 const MANAGE_TITLE: &str = "Edit Server Info";
 const NAME_LABEL: &str = "Server Name";
 const ADDRESS_LABEL: &str = "Server Address";
@@ -218,9 +219,9 @@ pub fn draw(p: &mut Painter, state: &mut GuiState, ctx: &ScreenCtx) {
 fn draw_version_menu(p: &mut Painter, state: &mut GuiState, ctx: &ScreenCtx, locked: bool) {
     use crate::protocol::version;
 
-    let current = version::selectable()
-        .find(|v| v.protocol == crate::protocol::preselected())
-        .unwrap_or(version::NATIVE);
+    let current = crate::protocol::preselected()
+        .and_then(version::ProtocolVersion::from_protocol)
+        .map_or(AUTO_VERSION, |v| v.name);
 
     let mut open = state.menu.version_open && !locked;
     let head = Button {
@@ -228,7 +229,7 @@ fn draw_version_menu(p: &mut Painter, state: &mut GuiState, ctx: &ScreenCtx, loc
         y: VERSION_Y,
         w: VERSION_W,
         h: WIDGET_HEIGHT,
-        label: current.name,
+        label: current,
         active: !locked,
         spans: None,
     };
@@ -243,16 +244,18 @@ fn draw_version_menu(p: &mut Painter, state: &mut GuiState, ctx: &ScreenCtx, loc
     let step = WIDGET_HEIGHT + VERSION_GAP;
     let mut picked = None;
     let mut count = 0.0;
-    for (i, v) in version::selectable().enumerate() {
+    let choices = std::iter::once((AUTO_VERSION, None))
+        .chain(version::selectable().map(|v| (v.name, Some(v.protocol))));
+    for (i, (name, protocol)) in choices.enumerate() {
         let y = VERSION_Y + (i as f32 + 1.0) * step;
-        if Button::new(VERSION_X, y, VERSION_W, WIDGET_HEIGHT, v.name).draw(p, ctx) {
-            picked = Some(v.protocol);
+        if Button::new(VERSION_X, y, VERSION_W, WIDGET_HEIGHT, name).draw(p, ctx) {
+            picked = Some(protocol);
         }
         count = i as f32 + 1.0;
     }
 
     if let Some(protocol) = picked {
-        crate::protocol::set_forced(Some(protocol));
+        crate::protocol::set_forced(protocol);
         state.menu.version_open = false;
         return;
     }

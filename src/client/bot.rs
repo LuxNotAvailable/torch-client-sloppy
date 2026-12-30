@@ -238,6 +238,18 @@ fn bot_heartbeat(
     }
 }
 
+/// A proxy refuses a login too soon after the last from the same address
+/// (Velocity's `login-ratelimit`, 3 s by default).
+const LOGIN_SPACING: std::time::Duration = std::time::Duration::from_secs(4);
+
+static LAST_LOGIN: std::sync::Mutex<Option<crate::platform::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn may_login_again() -> bool {
+    let last = *LAST_LOGIN.lock().unwrap();
+    last.is_none_or(|at| at.elapsed() >= LOGIN_SPACING)
+}
+
 pub(crate) fn start_bot(address: String) {
     if let Err(reason) = crate::platform::address::check(&address) {
         log_error!("net", "{reason}");
@@ -366,6 +378,7 @@ pub(crate) fn start_bot(address: String) {
             #[cfg(not(feature = "eagler"))]
             let bridged: Option<azalea_protocol::address::ResolvedAddr> = None;
 
+            *LAST_LOGIN.lock().unwrap() = Some(crate::platform::time::Instant::now());
             let result = match &bridged {
                 Some(resolved) => run_client(account, resolved, generation).await,
                 None => run_client(account, address.as_str(), generation).await,
@@ -440,6 +453,14 @@ async fn handle_event(
         Event::Spawn => {
             crate::diag::on_spawned();
             log_info!("net", "spawned; the world is up");
+            let address = shared.lock().unwrap().session.current_address.clone();
+            if let Some(server) = address.and_then(|a| crate::protocol::switch::arrived(&a)) {
+                bot.write_packet(
+                    azalea_protocol::packets::game::s_chat_command::ServerboundChatCommand {
+                        command: format!("server {server}"),
+                    },
+                );
+            }
             let mut s = shared.lock().unwrap();
             if s.session_ended {
                 return Ok(());
@@ -480,6 +501,9 @@ async fn handle_event(
                 );
                 return Ok(());
             };
+            if let (Some(reason), Some(address)) = (&reason, &s.session.current_address) {
+                crate::protocol::switch::join_refused(address, reason);
+            }
             s.end_session(
                 format!("Disconnected: {}", msg),
                 reason.as_ref().map(crate::client::chat_text::to_spans),

@@ -1529,6 +1529,11 @@ pub(crate) fn handle_tick(bot: &Client, shared: &Arc<SharedMutex>) {
             continue;
         }
         if is_command {
+            let address = shared.lock().unwrap().session.current_address.clone();
+            if address.is_some_and(|a| crate::protocol::switch::intercept(&a, &content)) {
+                bot.disconnect();
+                return;
+            }
             bot.write_packet(ServerboundChatCommand { command: content });
         } else {
             bot.write_packet(chat_sign::chat_packet(bot, content, signing));

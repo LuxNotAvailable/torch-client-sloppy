@@ -23,6 +23,8 @@ slots! {
     MODULES = "modules.json";
     /// Mod channels each NeoForge server required, claimed on joining it.
     NEOFORGE_CHANNELS = "neoforge_channels.json";
+    /// Versions learned from servers behind a proxy (`protocol::switch`).
+    SERVER_VERSIONS = "server_versions.json";
     PROFILE = "profile.json";
     ACCOUNTS = "accounts.json";
     COMMAND_HISTORY = "command_history.txt";

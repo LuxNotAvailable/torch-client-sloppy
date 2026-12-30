@@ -13,6 +13,7 @@ pub(crate) mod neoforge;
 pub(crate) mod packets;
 pub(crate) mod registries;
 pub(crate) mod remap;
+pub(crate) mod switch;
 mod v767;
 mod v767_items;
 mod v775;
@@ -52,10 +53,9 @@ pub(crate) fn set_forced(protocol: Option<i32>) {
     FORCED.store(protocol, Ordering::Relaxed);
 }
 
-pub(crate) fn preselected() -> i32 {
-    forced()
-        .or_else(from_env)
-        .unwrap_or(version::NATIVE.protocol)
+/// The version every join uses; `None` follows each server's own.
+pub(crate) fn preselected() -> Option<i32> {
+    forced().or_else(from_env)
 }
 
 static SEEN: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
@@ -73,7 +73,7 @@ pub(crate) fn remember(address: &str, protocol: i32) {
 }
 
 pub(crate) async fn detect(address: &str) {
-    if let Some(forced) = forced().or_else(from_env) {
+    if let Some(forced) = preselected().or_else(|| switch::protocol_for(address)) {
         set_session(Some(forced));
         return;
     }
