@@ -216,8 +216,8 @@ the modded block entities within 12 blocks of the player (Java's
 - `overlay`: drawn over the slots and their items, in order: `blit`s,
   `fill`s (`x`, `y`, `width`, `height`, ARGB `color`) and `item`s (`item`,
   `count`, `x`, `y`, drawn as a slot would): `renderSlotOverlays`, ghost
-  items, a tab's contents. `glyphs` draws many `width` x `height` pieces of
-  one `texture`, each `[[x, y, u, v], color]`: a mod's own font.
+  items, a tab's contents. `characters` (`x`, `y`, `grid`) is a mod's
+  own fixed-width text, the `grid` as the `characters` geometry below.
 - `plugin_slots`: menu slots whose clicks are the plugin's (Java handles
   them on the client: a filter's ghost slots). A click on one moves
   nothing and is a `slot_click` input.
@@ -356,6 +356,7 @@ Geometry:
 | `text` | `lines` (with `§` codes), `color` (ARGB), `shadow`, `glowing` | text as a sign draws it, readable from `+Z`, one font pixel a sixteenth: displays, nixie tubes, labels |
 | `item` | `item` (an item id), `flat` (optional transform) | an item as Java's `ItemDisplayContext.FIXED` draws it: items on belts, depots, displays |
 | `quads` | a `BlockPart` | quads cut from a block's model that move: a copycat shaft, a door. Corners in blocks, unlike the rest |
+| `characters` | `texture` (the font's file), `texture_width`, `texture_height`, `width` and `height` of a character, `first`, `step`, `per_row` (where characters are in it), `columns`, `cells`, `palette`, `margin` | a mod's fixed-width text on coloured cells: a terminal in the world. Laid out as `text`, from the first cell's top left, unshaded. `cells` is a string, six hex digits a cell, row by row: the character, its colour and the one behind it, places in `palette` (ARGB; no alpha draws nothing). `margin` stretches the outer cells |
 | `joint` | | nothing drawn: a frame for other parts to hang from |
 
 An `item` is the item's model with its `fixed` display transform, centred

@@ -1048,7 +1048,7 @@ pub(crate) fn texture_file(path: &str) -> std::path::PathBuf {
     }
 }
 
-fn entity_image_usage() -> bevy::asset::RenderAssetUsages {
+pub(crate) fn entity_image_usage() -> bevy::asset::RenderAssetUsages {
     use bevy::asset::RenderAssetUsages;
     #[cfg(feature = "vulkan")]
     if crate::vk::terrain_dump::folder().is_some() {

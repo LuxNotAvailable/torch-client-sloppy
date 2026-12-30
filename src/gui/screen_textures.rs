@@ -82,13 +82,18 @@ pub fn mark_ready(slot: usize) {
     }
 }
 
-/// A texture's pixels at [`CELL`] x [`CELL`], from the asset layers
-/// (mod packages, then vanilla).
-pub fn load(key: &str) -> Option<Vec<u8>> {
+/// A texture at its own size, from the asset layers.
+pub fn read(key: &str) -> Option<image::RgbaImage> {
     let (ns, path) = key.split_once(':').unwrap_or(("minecraft", key));
     let file = crate::assets_root().parent()?.join(ns).join(path);
     let bytes = crate::platform::assets::read(&file)?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
+}
+
+/// A texture's pixels at [`CELL`] x [`CELL`], from the asset layers
+/// (mod packages, then vanilla).
+pub fn load(key: &str) -> Option<Vec<u8>> {
+    let image = read(key)?;
     let image = if image.dimensions() == (CELL, CELL) {
         image
     } else {

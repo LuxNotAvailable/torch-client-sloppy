@@ -369,23 +369,15 @@ fn draw_overlay(p: &mut Painter, d: &torch_mod_api::Draw, (left, top): (f32, f32
             let count = u8::try_from(*count).unwrap_or(u8::MAX);
             p.item_decorations(x, y, count, 0, 0);
         }
-        torch_mod_api::Draw::Glyphs {
-            texture,
-            width,
-            height,
-            texture_width,
-            texture_height,
-            glyphs,
-        } => {
-            for ([x, y, u, v], color) in glyphs {
-                p.texture_part(
-                    texture,
-                    (*u as f32, *v as f32, *width as f32, *height as f32),
-                    (*texture_width as f32, *texture_height as f32),
-                    left + *x as f32,
-                    top + *y as f32,
-                    *color,
-                );
+        torch_mod_api::Draw::Characters { x, y, grid } => {
+            let (left, top) = (left + *x as f32, top + *y as f32);
+            for ([x, y, w, h], argb) in grid.backgrounds() {
+                p.fill(left + x, top + y, w, h, argb);
+            }
+            let (w, h) = (grid.width as f32, grid.height as f32);
+            let size = (grid.texture_width as f32, grid.texture_height as f32);
+            for ([x, y, u, v], argb) in grid.characters() {
+                p.texture_part(&grid.texture, (u, v, w, h), size, left + x, top + y, argb);
             }
         }
     }

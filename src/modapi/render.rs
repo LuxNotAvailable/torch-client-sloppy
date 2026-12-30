@@ -208,6 +208,9 @@ struct Live {
     materials: HashMap<((u8, u8), torch_mod_api::Layer, bool), Handle<EntityMaterial>>,
     /// Item parts' materials, by light levels and the item's texture.
     item_materials: HashMap<(u8, u8, AssetId<Image>), Handle<EntityMaterial>>,
+    /// Mods' fonts (`Geometry::Characters`), by file, with their heights
+    /// ([`load_font`]); `None` for one that doesn't load.
+    fonts: HashMap<String, Option<(Handle<Image>, u32)>>,
     atlas: Option<Handle<Image>>,
     lights: crate::lighting::lightmap::LightCells,
     /// Entities a plugin draws, by entity id.
@@ -677,7 +680,10 @@ fn mergeable(parts: &[Part]) -> Vec<usize> {
             && p.layer == torch_mod_api::Layer::Cutout
             && !matches!(
                 p.geometry,
-                Geometry::Item { .. } | Geometry::Text { .. } | Geometry::Joint
+                Geometry::Item { .. }
+                    | Geometry::Text { .. }
+                    | Geometry::Characters(_)
+                    | Geometry::Joint
             )
     };
     (0..parts.len())
@@ -694,6 +700,62 @@ fn placed_quads(quads: &[BakedQuad], at: Affine3A) -> impl Iterator<Item = Baked
         q.normal = (normals * Vec3::from(q.normal)).normalize_or_zero().into();
         q
     })
+}
+
+/// Font pixels to sixteenths, y up as a sign's.
+const TEXT_DISPLAY: Transform =
+    Transform::from_scale(Vec3::new(1.0 / 16.0, -1.0 / 16.0, 1.0 / 16.0));
+
+/// A character grid as one mesh, its text just before its backgrounds. The
+/// font is `texels` high, over a row of white ([`load_font`]).
+fn characters_mesh(grid: &torch_mod_api::CharGrid, texels: u32) -> Option<Mesh> {
+    /// In sixteenths: enough for the depth buffer, too little to see.
+    const LIFT: f32 = 0.02;
+    let texels = texels as f32;
+    let white = [0.5, (texels + 0.5) / (texels + 1.0)];
+    let white = [white[0], white[1], white[0], white[1]];
+    let (w, h) = (grid.width as f32, grid.height as f32);
+    let (tw, th) = (
+        grid.texture_width.max(1) as f32,
+        grid.texture_height.max(1) as f32 * (texels + 1.0) / texels,
+    );
+    let backgrounds = grid.backgrounds().into_iter();
+    let characters = grid.characters().into_iter();
+    crate::blockentities::text::flat_mesh(
+        backgrounds
+            .map(|(rect, argb)| (rect, 0.0, white, argb))
+            .chain(characters.map(|([x, y, u, v], argb)| {
+                let uv = [u / tw, v / th, (u + w) / tw, (v + h) / th];
+                ([x, y, w, h], LIFT, uv, argb)
+            })),
+    )
+}
+
+/// A mod's font with a row of white added under it, for backgrounds in the
+/// same mesh, and its own height.
+fn load_font(texture: &str) -> Option<(Image, u32)> {
+    use wgpu_types::{Extent3d, TextureDimension, TextureFormat};
+    let Some(font) = crate::gui::screen_textures::read(texture) else {
+        crate::log_warn!("mods", "font {texture} doesn't load");
+        return None;
+    };
+    let (width, height) = font.dimensions();
+    let mut texels = font.into_raw();
+    texels.resize(texels.len() + width as usize * 4, 255);
+    let size = Extent3d {
+        width,
+        height: height + 1,
+        depth_or_array_layers: 1,
+    };
+    let mut image = Image::new(
+        size,
+        TextureDimension::D2,
+        texels,
+        TextureFormat::Rgba8UnormSrgb,
+        crate::entities::entity_image_usage(),
+    );
+    image.sampler = bevy::image::ImageSampler::nearest();
+    Some((image, height))
 }
 
 /// The merged parts' meshes, by whether they glow.
@@ -828,9 +890,39 @@ fn spawn_parts(
                         ))
                     })
                     .clone();
-                // Font pixels to sixteenths, y up as a sign's.
-                let display = Transform::from_scale(Vec3::new(1.0 / 16.0, -1.0 / 16.0, 1.0 / 16.0));
-                (a.meshes.add(mesh), material, part.transform, display)
+                (a.meshes.add(mesh), material, part.transform, TEXT_DISPLAY)
+            }
+            Geometry::Characters(grid) => {
+                let font = live.fonts.entry(grid.texture.clone()).or_insert_with(|| {
+                    let (font, height) = load_font(&grid.texture)?;
+                    Some((a.images.add(font), height))
+                });
+                let Some((font, height)) = font.clone() else {
+                    continue;
+                };
+                let Some(mesh) = characters_mesh(grid, height) else {
+                    continue;
+                };
+                let (levels, light) = if part.glowing {
+                    ((15, 15), bright)
+                } else {
+                    (levels, cell)
+                };
+                let material = live
+                    .item_materials
+                    .entry((levels.0, levels.1, font.id()))
+                    .or_insert_with(|| {
+                        a.materials.add(EntityMaterial::new(
+                            Some(font),
+                            LightMode::Flat,
+                            crate::draw::Alpha::Mask(0.1),
+                            0.1,
+                            Lit { light, ..lit },
+                            0,
+                        ))
+                    })
+                    .clone();
+                (a.meshes.add(mesh), material, part.transform, TEXT_DISPLAY)
             }
             Geometry::Item { item, flat } => {
                 let Some(items) = a.items.as_deref_mut() else {
@@ -1410,14 +1502,55 @@ fn geometry_quads(geometry: &Geometry) -> Option<(Vec<BakedQuad>, [f32; 4])> {
             let [r, g, b] = linear_rgb(*tint);
             Some((quads, [r, g, b, (*tint >> 24) as f32 / 255.0]))
         }
-        // Drawn from the item's own mesh or the font, not block quads.
-        Geometry::Item { .. } | Geometry::Text { .. } | Geometry::Joint => None,
+        // Drawn from the item's own mesh, the font or a mod's
+        // own, not block quads.
+        Geometry::Item { .. }
+        | Geometry::Text { .. }
+        | Geometry::Characters(_)
+        | Geometry::Joint => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grid_s_text_stands_before_its_backgrounds() {
+        let grid = torch_mod_api::CharGrid {
+            texture: "minecraft:textures/font/ascii.png".into(),
+            texture_width: 128,
+            texture_height: 128,
+            width: 8,
+            height: 8,
+            step: [8, 8],
+            per_row: 16,
+            columns: 1,
+            cells: vec![[17, 0, 1]],
+            palette: vec![0xFFFF_FFFF, 0xFF00_0000],
+            ..Default::default()
+        };
+        let (font, texels) = load_font(&grid.texture).unwrap();
+        // The white row under the font.
+        assert_eq!(font.size().y, texels + 1);
+        assert_eq!(font.data.as_ref().unwrap().last(), Some(&255));
+        let mesh = characters_mesh(&grid, texels).unwrap();
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("no texels");
+        };
+        assert_eq!(uvs.len(), 8);
+        let row = |uv: [f32; 2]| uv[1] * (texels + 1) as f32;
+        assert!(row(uvs[0]) > texels as f32);
+        // Character 17 is the second of the second row, an eighth down.
+        assert_eq!(uvs[4][0], 1.0 / 16.0);
+        assert!((row(uvs[4]) - texels as f32 / 16.0).abs() < 1e-3);
+        let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let positions = positions.as_float3().unwrap();
+        assert!(positions[4][2] > positions[0][2]);
+        assert!(load_font("m:textures/none.png").is_none());
+    }
 
     /// Where a transform puts a point (sixteenths).
     fn apply(t: &torch_mod_api::Transform, p: Vec3) -> Vec3 {

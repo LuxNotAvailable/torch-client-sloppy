@@ -215,8 +215,24 @@ fn first_split_line(atlas: &GuiAtlas, spans: &[Span], color: u32, max_width: f32
     line
 }
 
+/// Flat pieces of one texture: `[x, y, w, h]` (`y` down) at a depth,
+/// showing `[u0, v0, u1, v1]` (0 to 1) in an ARGB colour; `None` when none
+/// show.
+pub fn flat_mesh(pieces: impl Iterator<Item = ([f32; 4], f32, [f32; 4], u32)>) -> Option<Mesh> {
+    let mut quads = Quads::default();
+    for (rect, z, uv, argb) in pieces {
+        quads.push(rect, z, uv, unpack(argb), 0.0);
+    }
+    quads.finish()
+}
+
 struct TextMesh<'a> {
     atlas: &'a GuiAtlas,
+    quads: Quads,
+}
+
+#[derive(Default)]
+struct Quads {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
@@ -228,11 +244,7 @@ impl<'a> TextMesh<'a> {
     fn new(atlas: &'a GuiAtlas) -> TextMesh<'a> {
         TextMesh {
             atlas,
-            positions: Vec::new(),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            colors: Vec::new(),
-            indices: Vec::new(),
+            quads: Quads::default(),
         }
     }
 
@@ -336,16 +348,34 @@ impl<'a> TextMesh<'a> {
     }
 
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: [f32; 4], shear: f32) {
+        let [u0, v0] = self.atlas.uv(uv[0], uv[1]);
+        let [u1, v1] = self.atlas.uv(uv[2], uv[3]);
+        self.quads
+            .push([x, y, w, h], 0.0, [u0, v0, u1, v1], color, shear);
+    }
+
+    fn finish(self) -> Option<Mesh> {
+        self.quads.finish()
+    }
+}
+
+impl Quads {
+    fn push(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        z: f32,
+        [au0, av0, au1, av1]: [f32; 4],
+        color: [f32; 4],
+        shear: f32,
+    ) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let [au0, av0] = self.atlas.uv(uv[0], uv[1]);
-        let [au1, av1] = self.atlas.uv(uv[2], uv[3]);
         let base = self.positions.len() as u32;
-        self.positions.push([x + shear, y, 0.0]);
-        self.positions.push([x + w + shear, y, 0.0]);
-        self.positions.push([x + w, y + h, 0.0]);
-        self.positions.push([x, y + h, 0.0]);
+        self.positions.push([x + shear, y, z]);
+        self.positions.push([x + w + shear, y, z]);
+        self.positions.push([x + w, y + h, z]);
+        self.positions.push([x, y + h, z]);
         self.uvs.push([au0, av0]);
         self.uvs.push([au1, av0]);
         self.uvs.push([au1, av1]);

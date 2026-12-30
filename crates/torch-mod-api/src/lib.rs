@@ -610,6 +610,12 @@ pub enum Geometry {
         #[serde(default)]
         glowing: bool,
     },
+    /// A mod's fixed-width text on coloured cells (a terminal in the
+    /// world), at its font's own detail: laid out as [`Geometry::Text`] is,
+    /// `x` right and `y` down, a font pixel a sixteenth, from the first
+    /// cell's top left. Seen from both sides, unshaded; [`Part::glowing`]
+    /// for full light.
+    Characters(CharGrid),
     /// An item's model as `ItemDisplayContext.FIXED` draws it (item frames,
     /// Create's belts): its `fixed` display transform, centred on the
     /// part's origin, the block's corner before the part's transform (so
@@ -952,17 +958,12 @@ pub enum Draw {
         x: i32,
         y: i32,
     },
-    /// Many pieces of one texture, all `width` x `height`, each tinted (a
-    /// mod's own font): `[x, y, u, v]` and an ARGB colour.
-    Glyphs {
-        texture: String,
-        width: i32,
-        height: i32,
-        #[serde(default = "texture_size")]
-        texture_width: i32,
-        #[serde(default = "texture_size")]
-        texture_height: i32,
-        glyphs: Vec<([i32; 4], u32)>,
+    /// A mod's fixed-width text on coloured cells, its first cell at `x`,
+    /// `y`.
+    Characters {
+        x: i32,
+        y: i32,
+        grid: CharGrid,
     },
 }
 
@@ -1370,10 +1371,12 @@ pub struct BlockEntityAt {
 
 pub mod buf;
 pub mod catnip;
+mod chars;
 mod keys;
 pub mod mc;
 mod quads;
 
+pub use chars::CharGrid;
 pub use keys::glfw_key;
 pub use quads::{BlockModelView, BlockPart, ModelQuad};
 
