@@ -216,10 +216,15 @@ the modded block entities within 12 blocks of the player (Java's
 - `overlay`: drawn over the slots and their items, in order: `blit`s,
   `fill`s (`x`, `y`, `width`, `height`, ARGB `color`) and `item`s (`item`,
   `count`, `x`, `y`, drawn as a slot would): `renderSlotOverlays`, ghost
-  items, a tab's contents.
+  items, a tab's contents. `glyphs` draws many `width` x `height` pieces of
+  one `texture`, each `[[x, y, u, v], color]`: a mod's own font.
 - `plugin_slots`: menu slots whose clicks are the plugin's (Java handles
   them on the client: a filter's ghost slots). A click on one moves
   nothing and is a `slot_click` input.
+- `raw_input`: the screen takes the keyboard whole, as a terminal does. Its
+  value is the area (`x`, `y`, `width`, `height`) the mouse is reported
+  over, all 0 for none. No bind but Escape acts there, and the inputs
+  below marked "raw" come in place of `key`.
 - `title_at`, `inventory_label_at` (default `[8, 6]` and
   `[8, height - 94]`), `hide_title`, `hide_inventory_label`, and `texts`
   (`renderLabels`'s other strings: `text`, `x`, `y`, `color`, `shadow`,
@@ -236,12 +241,19 @@ send the packets `removed` sends and forget the screen's state there). Keys come
 acts on them: Java's `keyPressed`. Answer `consumed` to keep the client
 from acting (Escape won't close), `close` to close the screen.
 
+The raw inputs, only on a screen with `raw_input`: `{"kind": "raw_key",
+"key", "down", "repeat", "shift", "ctrl", "alt"}` (`glfw_key` gives Java's
+number), `{"kind": "char", "text"}` (`charTyped`), `{"kind": "paste",
+"text"}` (the clipboard, for Ctrl+V), `{"kind": "mouse", "action", "button",
+"x", "y"}` (`down`, `up`, `drag` or `{"wheel": 1.0}`; a drag follows its
+button off the area) and `{"kind": "tick"}`, 20 times a second.
+
 The client draws the background, the buttons, text fields and scroll
 bars, then the slots and items, the overlay, then the labels, and
 handles clicks as on vanilla menus. Shift-click isn't predicted (the mod's
 `quickMoveStack` runs on the server; its answer moves the items). A menu
 type no plugin registers opens as a plain grid: its slots nine to a row
-over the inventory. Textures load on demand, up to 8 per screen, each
+over the inventory. Textures load on demand, up to 8 at once per screen, each
 squeezed into a 256-pixel cell.
 
 `keys` lists `KeyBinding`s: `name` (Java's, `keybind.mymod.open`; the

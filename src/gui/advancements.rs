@@ -481,7 +481,14 @@ fn draw_contents(p: &mut Painter, tab: &mut Tab, tree: &AdvancementTree, ox: i32
             let ty = (oy + top + 16 * y) as f32;
             if tab.background.contains(':') {
                 // The whole texture to each 16 x 16 tile, as Java blits it.
-                p.texture_part(tab.background, (0.0, 0.0, 16.0, 16.0), (16.0, 16.0), tx, ty);
+                p.texture_part(
+                    tab.background,
+                    (0.0, 0.0, 16.0, 16.0),
+                    (16.0, 16.0),
+                    tx,
+                    ty,
+                    0xFFFF_FFFF,
+                );
             } else {
                 p.blit_sheet(tab.background, 0.0, 0.0, 16.0, 16.0, tx, ty);
             }

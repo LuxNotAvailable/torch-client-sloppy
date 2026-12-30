@@ -13,21 +13,34 @@ pub const CELL: u32 = SCREEN_TEXTURE_PX;
 struct Textures {
     slots: HashMap<String, usize>,
     ready: Vec<bool>,
+    /// When each slot was last asked for, by `clock`.
+    used: Vec<u64>,
+    clock: u64,
     pending: Vec<(usize, String)>,
 }
 
 impl Textures {
-    /// The slot `key` has, claiming one; a full set starts over.
+    /// The slot `key` has, claiming one; a full set gives up the
+    /// one longest unused.
     fn request(&mut self, key: &str) -> usize {
-        if let Some(slot) = self.slots.get(key) {
-            return *slot;
+        self.clock += 1;
+        if let Some(&slot) = self.slots.get(key) {
+            self.used[slot] = self.clock;
+            return slot;
         }
-        if self.slots.len() >= SCREEN_TEXTURE_SLOTS {
-            *self = Textures::default();
-        }
-        let slot = self.slots.len();
+        let slot = if self.slots.len() < SCREEN_TEXTURE_SLOTS {
+            self.ready.push(false);
+            self.used.push(self.clock);
+            self.slots.len()
+        } else {
+            let oldest = (0..self.used.len()).min_by_key(|&s| self.used[s]);
+            let slot = oldest.unwrap_or(0);
+            self.slots.retain(|_, s| *s != slot);
+            self.ready[slot] = false;
+            self.used[slot] = self.clock;
+            slot
+        };
         self.slots.insert(key.to_owned(), slot);
-        self.ready.push(false);
         self.pending.push((slot, key.to_owned()));
         slot
     }
@@ -98,8 +111,12 @@ mod tests {
         for i in 2..SCREEN_TEXTURE_SLOTS {
             t.request(&format!("m:{i}.png"));
         }
-        // Full: the next one starts the set over.
-        assert_eq!(t.request("m:new.png"), 0);
-        assert_eq!(t.slots.len(), 1);
+        // Full: the next one takes the slot longest unused, `b`'s.
+        t.ready[1] = true;
+        t.request("m:a.png");
+        assert_eq!(t.request("m:new.png"), 1);
+        assert!(!t.ready(1));
+        assert_eq!(t.request("m:a.png"), 0);
+        assert_eq!(t.slots.len(), SCREEN_TEXTURE_SLOTS);
     }
 }

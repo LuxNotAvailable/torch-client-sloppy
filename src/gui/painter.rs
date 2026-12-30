@@ -423,7 +423,8 @@ impl<'a> Painter<'a> {
     }
 
     /// `GuiGraphics.blit` from a mod screen's texture: a `w` x `h` piece
-    /// at (`u`, `v`) of a `tex_w` x `tex_h` UV space, drawn at (`x`, `y`).
+    /// at (`u`, `v`) of a `tex_w` x `tex_h` UV space, drawn at (`x`, `y`)
+    /// tinted `argb`.
     /// Draws nothing until the texture is uploaded.
     pub fn texture_part(
         &mut self,
@@ -432,6 +433,7 @@ impl<'a> Painter<'a> {
         (tex_w, tex_h): (f32, f32),
         x: f32,
         y: f32,
+        argb: u32,
     ) {
         let Some(slot) = crate::gui::screen_textures::slot(texture) else {
             return;
@@ -441,7 +443,7 @@ impl<'a> Painter<'a> {
         };
         let cell = crate::gui::screen_textures::CELL as f32;
         let (kx, ky) = (cell / tex_w.max(1.0), cell / tex_h.max(1.0));
-        self.region_part(r, u * kx, v * ky, w * kx, h * ky, x, y, w, h, [1.0; 4]);
+        self.region_part(r, u * kx, v * ky, w * kx, h * ky, x, y, w, h, unpack(argb));
     }
 
     pub fn sprite_part(&mut self, name: &str, sx: f32, sy: f32, w: f32, h: f32, x: f32, y: f32) {

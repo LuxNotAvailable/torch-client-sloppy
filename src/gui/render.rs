@@ -663,6 +663,13 @@ pub(crate) fn collect_input(
     input.page_up |= nav.page_up;
     input.page_down |= nav.page_down;
 
+    // The plugin hears these itself (`app::input::raw_keys`).
+    if state.raw_keys() {
+        input.typed.clear();
+        input.edits.clear();
+        input.pressed_key = None;
+    }
+
     let creative_search_focused =
         state.screen == Screen::Creative && state.creative.search_focused();
     if binds.just(keybinds::Action::Inventory, &keys, &buttons)

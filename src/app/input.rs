@@ -1,3 +1,4 @@
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowFocused};
@@ -1176,7 +1177,7 @@ fn mod_keys(
     use crate::gui::Screen;
     state.keybinds.sync();
     let pressed = state.keybinds.mod_just(keys, buttons);
-    if pressed.is_empty() {
+    if pressed.is_empty() || state.anvil_typing() {
         return;
     }
     // In the world, or a menu screen (Java's `AbstractContainerScreen`):
@@ -1310,8 +1311,57 @@ fn inventory_slot(len: usize, player: Option<Option<usize>>, i: usize) -> Option
     Some(index as u32)
 }
 
+/// The frame's keys, told to a plugin's raw input screen
+/// (`Screen::raw_input`) as they came: whether it asked to close, and
+/// whether it consumed Escape.
+fn raw_keys(window: i32, keys: &ButtonInput<KeyCode>, events: &[KeyboardInput]) -> (bool, bool) {
+    use torch_mod_api::ScreenInput;
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let (mut close, mut escape_consumed) = (false, false);
+    for ev in events {
+        let down = ev.state.is_pressed();
+        if down && ev.key_code == KeyCode::KeyV && ctrl && !shift && !alt {
+            let text = crate::gui::render::clipboard_get();
+            close |= crate::modapi::screens::input(window, ScreenInput::Paste { text }).close;
+            continue;
+        }
+        let bound = crate::gui::keybinds::Bound::Key(ev.key_code);
+        let key = bound.serialized_name();
+        if key != "key.keyboard.unknown" {
+            let answer = crate::modapi::screens::input(
+                window,
+                ScreenInput::RawKey {
+                    key: key.to_owned(),
+                    down,
+                    repeat: ev.repeat,
+                    shift,
+                    ctrl,
+                    alt,
+                },
+            );
+            close |= answer.close;
+            escape_consumed |= ev.key_code == KeyCode::Escape && answer.consumed;
+        }
+        // Ctrl alone types nothing; with Alt it is AltGr.
+        if down && (!ctrl || alt) {
+            let text: String = match &ev.logical_key {
+                Key::Character(s) => s.chars().filter(|c| !c.is_control()).collect(),
+                Key::Space => " ".to_owned(),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                close |= crate::modapi::screens::input(window, ScreenInput::Char { text }).close;
+            }
+        }
+    }
+    (close, escape_consumed)
+}
+
 pub(crate) fn toggle_screen(
     keys: Res<ButtonInput<KeyCode>>,
+    mut key_events: MessageReader<KeyboardInput>,
     buttons: Res<ButtonInput<MouseButton>>,
     shared: Res<Shared>,
     mut state: ResMut<crate::gui::GuiState>,
@@ -1319,6 +1369,8 @@ pub(crate) fn toggle_screen(
 ) {
     use crate::gui::Screen;
 
+    // Read first: a frame that returns early leaves none for the next.
+    let key_events: Vec<KeyboardInput> = key_events.read().cloned().collect();
     if crate::gui::keyboard_elsewhere() {
         return;
     }
@@ -1397,7 +1449,11 @@ pub(crate) fn toggle_screen(
     // A plugin's screen hears keys first (Java's `keyPressed`): one it
     // consumes isn't the client's; a close it asks for is Escape's.
     let (mut close_key, mut toggle_key) = (close_key, toggle_key);
-    if let Screen::Container(crate::session::ContainerKind::Modded(_)) = state.screen
+    if state.raw_keys() {
+        let window = shared.0.lock().unwrap().session.container.container_id;
+        let (close, escape_consumed) = raw_keys(window, &keys, &key_events);
+        close_key = close || (close_key && !escape_consumed);
+    } else if let Screen::Container(crate::session::ContainerKind::Modded(_)) = state.screen
         && !state.container.plugin.typing()
     {
         let window = shared.0.lock().unwrap().session.container.container_id;

@@ -1269,6 +1269,13 @@ impl GuiState {
                 && self.container.plugin.typing())
     }
 
+    /// The keyboard is a mod screen's own (`Screen::raw_input`).
+    pub fn raw_keys(&self) -> bool {
+        matches!(self.screen, Screen::Container(ContainerKind::Modded(_)))
+            && self.container.plugin.raw_keys()
+            && !self.recipe_viewer.search_focused()
+    }
+
     pub fn in_menu(&self) -> bool {
         if self.screen.is_menu() || (self.screen.is_options() && self.options_parent.is_menu()) {
             return true;

@@ -21,13 +21,33 @@ pub struct PluginUi {
     window: i32,
     fields: std::collections::HashMap<String, (crate::gui::widgets::TextBox, String)>,
     drag: Option<String>,
+    /// The screen takes raw input: the buttons held since a press on its
+    /// area, where the mouse was, and when it last ticked.
+    raw: Option<RawInput>,
     /// The plugin answered `close`: the screen closes as Escape would.
     pub close: bool,
 }
 
+#[derive(Default)]
+struct RawInput {
+    held: [bool; 3],
+    at: (f32, f32),
+    ticked: f32,
+}
+
 impl PluginUi {
-    /// A text field has focus: keys are typing, not binds.
+    /// A text field has focus, or the screen takes every key: keys are
+    /// typing, not binds.
     pub fn typing(&self) -> bool {
+        self.raw.is_some() || self.field_focused()
+    }
+
+    /// Every key is the plugin's (`Screen::raw_input`).
+    pub fn raw_keys(&self) -> bool {
+        self.raw.is_some() && !self.field_focused()
+    }
+
+    fn field_focused(&self) -> bool {
         self.fields.values().any(|(f, _)| f.focused)
     }
 }
@@ -201,6 +221,7 @@ fn draw_screen(
     }
     text_fields(p, ctx, ui, screen, (left, top), &mut events);
     scroll_bars(p, ctx, ui, screen, (left, top), &mut events);
+    raw_input(ctx, &mut ui.raw, screen.raw_input, (left, top), &mut events);
     let hovered = slots::panel(
         p,
         Layout::Modded,
@@ -348,7 +369,88 @@ fn draw_overlay(p: &mut Painter, d: &torch_mod_api::Draw, (left, top): (f32, f32
             let count = u8::try_from(*count).unwrap_or(u8::MAX);
             p.item_decorations(x, y, count, 0, 0);
         }
+        torch_mod_api::Draw::Glyphs {
+            texture,
+            width,
+            height,
+            texture_width,
+            texture_height,
+            glyphs,
+        } => {
+            for ([x, y, u, v], color) in glyphs {
+                p.texture_part(
+                    texture,
+                    (*u as f32, *v as f32, *width as f32, *height as f32),
+                    (*texture_width as f32, *texture_height as f32),
+                    left + *x as f32,
+                    top + *y as f32,
+                    *color,
+                );
+            }
+        }
     }
+}
+
+/// A raw input screen's ticks, and the mouse on its `area`: presses and the
+/// wheel over it, drags and releases of the buttons pressed on it.
+fn raw_input(
+    ctx: &ScreenCtx,
+    raw: &mut Option<RawInput>,
+    area: Option<[i32; 4]>,
+    (left, top): (f32, f32),
+    events: &mut Vec<torch_mod_api::ScreenInput>,
+) {
+    use torch_mod_api::{MouseAction, ScreenInput};
+    let Some(area) = area else {
+        *raw = None;
+        return;
+    };
+    let input = ctx.input;
+    let raw = raw.get_or_insert_with(|| RawInput {
+        ticked: input.time,
+        ..RawInput::default()
+    });
+    const TICK: f32 = 0.05;
+    // After a stall, a few ticks and not all it missed.
+    raw.ticked = raw.ticked.max(input.time - 5.0 * TICK);
+    while input.time - raw.ticked >= TICK {
+        raw.ticked += TICK;
+        events.push(ScreenInput::Tick);
+    }
+
+    // Off the window, buttons are still let go, where the mouse last was.
+    let at = ctx.mouse().map_or(raw.at, |m| (m.x - left, m.y - top));
+    let [x, y, w, h] = area.map(|v| v as f32);
+    let over = ctx.hovering(left + x, top + y, w, h);
+    let mut mouse = |action, button| {
+        events.push(ScreenInput::Mouse {
+            action,
+            button,
+            x: at.0,
+            y: at.1,
+        });
+    };
+    let buttons = [
+        (input.left_click, input.left_down),
+        (input.right_click, input.right_down),
+        (input.middle_click, input.middle_down),
+    ];
+    for (i, (click, down)) in buttons.into_iter().enumerate() {
+        if click && over {
+            raw.held[i] = true;
+            mouse(MouseAction::Down, i as u8);
+        } else if raw.held[i] && at != raw.at {
+            mouse(MouseAction::Drag, i as u8);
+        }
+        if raw.held[i] && !down {
+            raw.held[i] = false;
+            mouse(MouseAction::Up, i as u8);
+        }
+    }
+    if input.scroll != 0.0 && over {
+        mouse(MouseAction::Wheel(input.scroll), 0);
+    }
+    raw.at = at;
 }
 
 /// The screen's text fields: focused by a click, edited by the client,
@@ -482,6 +584,7 @@ fn blit(p: &mut Painter, b: &torch_mod_api::Blit, (left, top): (f32, f32)) {
         (b.texture_width as f32, b.texture_height as f32),
         left + b.x as f32,
         top + b.y as f32,
+        0xFFFF_FFFF,
     );
 }
 
@@ -626,6 +729,52 @@ mod tests {
         assert_eq!(placed.slots[2], Some((8.0, 84.0)));
         assert_eq!(placed.slots[2 + 27], Some((8.0, 142.0)));
         assert_eq!(slot_pos(usize::MAX), HIDDEN);
+    }
+
+    #[test]
+    fn a_raw_screen_hears_ticks_and_a_drag_off_its_area() {
+        use torch_mod_api::{MouseAction, ScreenInput};
+        let mut raw = None;
+        let mut frame = |time, mouse, click, down, scroll| {
+            let input = crate::gui::render::GuiInput {
+                mouse: Some(bevy::math::Vec2::from(mouse)),
+                time,
+                left_click: click,
+                left_down: down,
+                scroll,
+                ..Default::default()
+            };
+            let ctx = ScreenCtx {
+                input: &input,
+                vw: 400.0,
+                vh: 300.0,
+            };
+            let mut events = Vec::new();
+            let area = Some([10, 10, 20, 20]);
+            raw_input(&ctx, &mut raw, area, (100.0, 50.0), &mut events);
+            events
+        };
+        let mouse = |action, x, y| ScreenInput::Mouse {
+            action,
+            button: 0,
+            x,
+            y,
+        };
+        // Pressed outside: not its press, nor its drag.
+        assert_eq!(frame(1.0, [5.0, 5.0], true, true, 1.0), []);
+        assert_eq!(frame(1.0, [115.0, 65.0], false, false, 0.0), []);
+        let down = frame(1.0, [115.0, 65.0], true, true, 0.0);
+        assert_eq!(down, [mouse(MouseAction::Down, 15.0, 15.0)]);
+        assert_eq!(frame(1.0, [115.0, 65.0], false, true, 0.0), []);
+        let drag = frame(1.0, [200.0, 65.0], false, true, 0.0);
+        assert_eq!(drag, [mouse(MouseAction::Drag, 100.0, 15.0)]);
+        let up = frame(1.0, [200.0, 65.0], false, false, 0.0);
+        assert_eq!(up, [mouse(MouseAction::Up, 100.0, 15.0)]);
+        let wheel = frame(1.0, [115.0, 65.0], false, false, -1.0);
+        assert_eq!(wheel, [mouse(MouseAction::Wheel(-1.0), 15.0, 15.0)]);
+        let ticks = |events: Vec<_>| events.iter().filter(|e| **e == ScreenInput::Tick).count();
+        assert_eq!(ticks(frame(1.12, [0.0, 0.0], false, false, 0.0)), 2);
+        assert!(ticks(frame(60.0, [0.0, 0.0], false, false, 0.0)) <= 5);
     }
 
     #[test]

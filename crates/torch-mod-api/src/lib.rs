@@ -921,6 +921,13 @@ pub struct Screen {
     /// is a [`ScreenInput::SlotClick`] and moves nothing.
     #[serde(default)]
     pub plugin_slots: Vec<u32>,
+    /// The screen takes the keyboard whole, as a focused widget of its own
+    /// does (a terminal): each key as [`ScreenInput::RawKey`] in place of
+    /// `Key`, typed text, pastes, and [`ScreenInput::Tick`]s. The mouse
+    /// over this area (`x`, `y`, `width`, `height`; empty for none) comes
+    /// as [`ScreenInput::Mouse`].
+    #[serde(default)]
+    pub raw_input: Option<[i32; 4]>,
 }
 
 /// Something drawn on a screen's overlay.
@@ -944,6 +951,18 @@ pub enum Draw {
         count: u32,
         x: i32,
         y: i32,
+    },
+    /// Many pieces of one texture, all `width` x `height`, each tinted (a
+    /// mod's own font): `[x, y, u, v]` and an ARGB colour.
+    Glyphs {
+        texture: String,
+        width: i32,
+        height: i32,
+        #[serde(default = "texture_size")]
+        texture_width: i32,
+        #[serde(default = "texture_size")]
+        texture_height: i32,
+        glyphs: Vec<([i32; 4], u32)>,
     },
 }
 
@@ -1081,9 +1100,53 @@ pub enum ScreenInput {
         #[serde(default)]
         ctrl: bool,
     },
+    /// On a screen with [`Screen::raw_input`], a key going `down` (again
+    /// while held: `repeat`) or up. [`glfw_key`] gives Java's number.
+    /// Escape closes the screen unless its answer is `consumed`; no other
+    /// key is the client's.
+    RawKey {
+        key: String,
+        down: bool,
+        #[serde(default)]
+        repeat: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        alt: bool,
+    },
+    /// Text typed there (`charTyped`), after its key.
+    Char { text: String },
+    /// The clipboard, for a Ctrl+V there (whose press isn't a `RawKey`).
+    Paste { text: String },
+    /// The mouse over its area, in GUI pixels from the screen's top left.
+    /// `button` is 0 left, 1 right, 2 middle.
+    Mouse {
+        action: MouseAction,
+        #[serde(default)]
+        button: u8,
+        x: f32,
+        y: f32,
+    },
+    /// Java's `containerTick`, 20 times a second there.
+    Tick,
     /// The screen closed, whoever closed it (Java's `removed`). Its answer
     /// is ignored; packets it sends go out.
     Closed,
+}
+
+/// What the mouse did ([`ScreenInput::Mouse`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    Down,
+    /// Its button let go, wherever that is.
+    Up,
+    /// Moved with its button held since a press on the area, on or off it.
+    Drag,
+    /// The wheel, by `mouseScrolled`'s `scrollY` (up is positive).
+    Wheel(f32),
 }
 
 /// What a plugin does with screen input.
@@ -1307,9 +1370,11 @@ pub struct BlockEntityAt {
 
 pub mod buf;
 pub mod catnip;
+mod keys;
 pub mod mc;
 mod quads;
 
+pub use keys::glfw_key;
 pub use quads::{BlockModelView, BlockPart, ModelQuad};
 
 /// Everything a port usually needs: the API types, vanilla's helpers
