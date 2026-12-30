@@ -1208,7 +1208,9 @@ pub fn panel(
     );
 
     let (w, h) = layout.size();
-    let outside = !ctx.hovering(left, top, w, h);
+    // A modded slot may hang off the panel (Sophisticated's upgrades): over
+    // one isn't outside, or releasing the click would drop what it picked up.
+    let outside = hovered_index.is_none() && !ctx.hovering(left, top, w, h);
     if outside {
         for right in [false, true] {
             let released = if right {

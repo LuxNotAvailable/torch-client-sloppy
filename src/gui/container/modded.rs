@@ -724,6 +724,54 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_hung_off_the_panel_isnt_outside() {
+        let atlas = crate::gui::atlas::build_gui_atlas(&crate::assets_root());
+        let mut p = Painter::new(&atlas, 0);
+        let screen = torch_mod_api::Screen {
+            width: 176,
+            height: 166,
+            slots: vec![Some([-15, 6])],
+            ..Default::default()
+        };
+        *PLACED.write() = screen_layout(&screen, 1 + PLAYER_SLOTS, None);
+        let snap = Snapshot {
+            menu_slots: vec![SlotStack::default(); 1 + PLAYER_SLOTS].into(),
+            carried: SlotStack {
+                item: "stone",
+                count: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut release = |x: f32| {
+            let input = crate::gui::GuiInput {
+                mouse: Some(bevy::math::Vec2::new(100.0 + x, 110.0)),
+                left_release: true,
+                ..Default::default()
+            };
+            let ctx = ScreenCtx {
+                input: &input,
+                vw: 400.0,
+                vh: 300.0,
+            };
+            let mut out = Vec::new();
+            let state = &mut slots::SlotState::default();
+            slots::panel(
+                &mut p,
+                Layout::Modded,
+                (100.0, 100.0),
+                &ctx,
+                &snap,
+                state,
+                &mut out,
+            );
+            out.len()
+        };
+        assert_eq!(release(-10.0), 0, "over the slot: nothing dropped");
+        assert_eq!(release(-40.0), 1, "past it: the stack is dropped");
+    }
+
+    #[test]
     fn a_raw_screen_hears_ticks_and_a_drag_off_its_area() {
         use torch_mod_api::{MouseAction, ScreenInput};
         let mut raw = None;
