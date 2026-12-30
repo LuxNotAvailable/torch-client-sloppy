@@ -859,6 +859,9 @@ pub struct ScreenView {
     /// `menu.getSlot(i).getItem()`. A change asks for the screen again.
     #[serde(default)]
     pub items: Vec<Option<ItemView>>,
+    /// Java's `menu.containerId`, for a mod's packets that name the menu.
+    #[serde(default)]
+    pub container_id: i32,
 }
 
 /// A menu screen: Java's `AbstractContainerScreen`. Coordinates are GUI

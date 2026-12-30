@@ -986,6 +986,7 @@ mod tests {
                 count: 3,
                 ..Default::default()
             })],
+            container_id: 1,
         };
         let input = serde_json::to_vec(&view).unwrap();
         let screen = runtime.screen(&input, Default::default()).unwrap().unwrap();

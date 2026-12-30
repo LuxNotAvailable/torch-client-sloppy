@@ -57,6 +57,7 @@ impl Open {
             window,
             player_start,
             items,
+            container_id: self.window,
         })
     }
 }

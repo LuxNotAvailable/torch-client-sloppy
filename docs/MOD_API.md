@@ -164,7 +164,8 @@ can't depend on position or time, since the answer is kept per state.
 
 `screen` is Java's `MenuScreens.register` plus the screen class. It gets a
 `ScreenView` (`{"menu": ..., "title": ..., "extra": [...], "data": [...],
-"slots": 38, "window": [427, 240], "player_start": 2, "items": [...]}`):
+"slots": 38, "window": [427, 240], "player_start": 2, "items": [...],
+"container_id": 7}`; the last is Java's `menu.containerId`):
 `items` is what each slot holds (`ItemView`s, `null` empty), `extra` is the data NeoForge opened
 the menu with (the buffer the mod's `IContainerFactory` reads, often a
 block position; read it with `buf::Reader`), `data` the menu's
