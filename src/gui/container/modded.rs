@@ -239,13 +239,14 @@ fn draw_screen(
         );
     }
     for t in &screen.texts {
+        let text = shorten(&p.atlas.font, &t.text, t.max_width);
         let half = if t.center {
-            (p.atlas.font.width_str(&t.text) / 2.0).floor()
+            (p.atlas.font.width_str(&text) / 2.0).floor()
         } else {
             0.0
         };
         p.text_plain(
-            &t.text,
+            &text,
             left + t.x as f32 - half,
             top + t.y as f32,
             t.color,
@@ -260,6 +261,21 @@ fn draw_screen(
         crate::gui::tooltip::draw_lines(p, &lines, m.x, m.y, ctx.vw, ctx.vh);
     }
     hovered
+}
+
+/// `s`, cut to end in `...` when wider than `max` pixels.
+fn shorten<'a>(
+    font: &crate::text::Font,
+    s: &'a str,
+    max: Option<i32>,
+) -> std::borrow::Cow<'a, str> {
+    match max.map(|m| m as f32) {
+        Some(max) if font.width_str(s) > max => {
+            let room = max - font.width_str("...");
+            (crate::gui::widgets::trim_to_width(font, s, room) + "...").into()
+        }
+        _ => s.into(),
+    }
 }
 
 /// Takes clicks on `plugin_slots` out of `out` into `events`; whether any
@@ -558,6 +574,22 @@ fn draw_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_too_wide_for_its_room_ends_in_dots() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("reference/minecraft-26.3/assets/minecraft");
+        let font = &crate::text::Font::load(&assets).0;
+        let name = "Acoustic Grand Piano";
+        assert_eq!(shorten(font, name, None), name);
+        assert_eq!(shorten(font, name, Some(200)), name);
+        let cut = shorten(font, name, Some(51));
+        assert!(
+            cut.ends_with("...") && font.width_str(&cut) <= 51.0,
+            "{cut}"
+        );
+        assert!(font.width_str(&cut) > 40.0, "{cut}");
+    }
 
     #[test]
     fn the_plain_grid_puts_the_inventory_under_the_menu_s_rows() {

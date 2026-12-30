@@ -894,7 +894,7 @@ fn strip_formatting(s: &str) -> String {
     out
 }
 
-fn trim_to_width(font: &crate::text::Font, s: &str, max: f32) -> String {
+pub(in crate::gui) fn trim_to_width(font: &crate::text::Font, s: &str, max: f32) -> String {
     let mut out = String::new();
     let mut w = 0.0;
     for c in s.chars() {

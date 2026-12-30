@@ -222,7 +222,7 @@ the modded block entities within 12 blocks of the player (Java's
 - `title_at`, `inventory_label_at` (default `[8, 6]` and
   `[8, height - 94]`), `hide_title`, `hide_inventory_label`, and `texts`
   (`renderLabels`'s other strings: `text`, `x`, `y`, `color`, `shadow`,
-  `center` for `x` as the middle). Texts, tooltips, labels and hints that are
+  `center` for `x` as the middle, `max_width` to cut a long one with `...`). Texts, tooltips, labels and hints that are
   language keys (after any `§` codes) are translated.
 
 `screen_input` gets a `ScreenEvent` (`screen`, the `ScreenView`, and

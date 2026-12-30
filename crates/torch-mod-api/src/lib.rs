@@ -1163,6 +1163,9 @@ pub struct ScreenText {
     /// `x` is its middle, not its left (`x - font.width(text) / 2`).
     #[serde(default)]
     pub center: bool,
+    /// Text wider than this many pixels is cut to fit and ends in `...`.
+    #[serde(default)]
+    pub max_width: Option<i32>,
 }
 
 fn label_grey() -> u32 {
@@ -1361,7 +1364,7 @@ pub mod host {
         {
             let state = serde_json::to_vec(state).unwrap_or_default();
             let mut buf = vec![0u8; 4096];
-            let mut ask = |buf: &mut Vec<u8>| {
+            let ask = |buf: &mut Vec<u8>| {
                 // SAFETY: the host reads `state` and writes at most `cap`
                 // bytes into `buf`.
                 unsafe { quads_import(state.as_ptr(), state.len(), buf.as_mut_ptr(), buf.len()) }
